@@ -1,290 +1,302 @@
 # Gearwork
 
-A single-binary durable execution engine for Rust applications, using a LISP-flavored workflow language and embedded storage — no external database required.
+A single-server durable execution engine. Workflows are written in Trongoscript, a small LISP dialect, and run inside one Rust binary with embedded storage — no external database, no service mesh, no separate worker fleet to operate.
+
+Temporal and Cadence are built for horizontal scale, and they charge for it up front: a Cassandra or PostgreSQL cluster, gRPC services, and worker pools, all running before your first workflow does. Gearwork is for the other case — the large class of problems where one reliable server is enough and operational simplicity is worth more than multi-node throughput. It collapses the execution engine, the state store, and the workflow runtime into a single process. You still get the durable-execution guarantees: activities run once, results survive a crash, timers fire after a restart, retries back off, and a workflow resumes exactly where it stopped.
+
+The mechanism underneath is partial evaluation. A workflow is an expression tree. The engine reduces the pure parts eagerly and suspends the side-effecting parts, persisting the residual tree between steps. Resuming a workflow is just continuing to reduce the tree it left behind. There is no separate "replay" code path — replay *is* evaluation.
 
 ---
 
-Distributed systems promise resilience, but the infrastructure to achieve it often comes with substantial overhead. Temporal and Cadence are powerful, but they require Cassandra or PostgreSQL clusters, gRPC service meshes, and separate worker pools just to run a workflow. You spend as much time operating the orchestration layer as you do writing application logic. Gearwork takes a different approach: it collapses the execution engine, the state store, and the workflow runtime into a single Rust binary. You get durable execution semantics — retries, timers, activity isolation, crash recovery — without the distributed infrastructure.
+## How it works
 
-This is a deliberate trade-off. Gearwork is not trying to replace Temporal for systems that need horizontal scaling across dozens of nodes. It is designed for the large class of problems where a single reliable server is sufficient and operational simplicity matters.
+A workflow is a Trongoscript program. Most of it is ordinary functional code; the durable boundary is a single special form, `run-activity`, that marks a side effect.
 
----
+```lisp
+(defworkflow process-order [order-id]
+  (let [order   (run-activity :name "fetch-order"  :args {:id order-id})
+        payment (run-activity :name "charge-card"  :args {:amount (get order :total)})]
+    (run-activity :name "send-receipt" :args {:to (get order :email)
+                                              :charge (get payment :id)})))
+```
 
-## Features
+When the engine evaluates this, `fetch-order` is the only activity it can run first — `charge-card` depends on `order`, and `send-receipt` depends on both. The engine dispatches `fetch-order`, suspends, and persists. When the result arrives it substitutes the value back into the tree, reduces again, and now `charge-card` is ready. Ordering falls out of the data dependencies; there is no explicit `await`.
 
-- **Embedded storage via Fjall** — Gearwork uses Fjall, a pure-Rust LSM-tree storage engine, as its default persistence layer. There is no external database to provision, replicate, or back up separately. Your workflow event history lives in the same process.
+Two activities that *don't* depend on each other become dispatchable in the same reduction pass, so they run together. Parallelism is implicit — it is a property of the expression, not an annotation.
 
-- **Trongoscript workflow language** — Workflows are written in Trongoscript, a homoiconic LISP dialect. Because a workflow is an AST that can be walked, rewritten, and serialized, the engine can pause execution mid-workflow by persisting the residual expression tree. This is not a convention layered on top of a general-purpose language — it is a structural property of the representation.
-
-- **Partial evaluation over blocking** — Instead of blocking a thread waiting for each activity to complete, Gearwork performs binding-time analysis on the workflow AST and eagerly evaluates all pure, static nodes in any order. Only nodes marked as side-effects are quarantined and deferred. This means the engine can make progress on independent parts of a workflow concurrently without explicit parallelism annotations.
-
-- **Three activity tiers** — Activities can run as in-process Rust functions, as polyglot polling workers over HTTP or gRPC, or as async subprocesses via Tokio. You choose the right execution boundary for each activity based on isolation, language, and latency requirements.
-
-- **Non-cascading timer wheels** — The timer system uses a multi-layer BitWheel architecture (milliseconds through days) with non-cascading promotion. Long-scheduled timers do not cause GC-style spikes when they fire. All timer state is persisted in the event history, so timers survive process restarts.
-
-- **Apache OpenDAL memoization** — Activity results can be cached through a unified abstraction over local filesystem, S3, GCS, Azure Blob, and Redis. Cache policies are declared directly on activity nodes in the workflow AST — no separate caching infrastructure to wire up.
-
-- **Exponential backoff retry policies** — Each activity can declare its own retry configuration, including maximum attempts, base delay, maximum delay, and a list of non-retryable error codes. Retries are tracked in the durable event history, not in ephemeral in-process state.
+If the process dies between any two steps, nothing is lost. Every decision (an activity scheduled, a result received, a timer started) is an event appended to a durable log before it takes effect. On restart the engine rebuilds its state — including pending timers — by reading that log.
 
 ---
 
-## Quick Start
+## Quick start
 
-Add Gearwork to your `Cargo.toml`:
+Build the binary:
+
+```
+$ cargo build --release
+```
+
+Write a config file, `gearwork.toml`:
 
 ```toml
-[dependencies]
-gearwork = "0.1"
+data_dir  = "./gearwork-data"
+bind_addr = "127.0.0.1:8080"
+
+[cache]
+default_ttl_seconds = 3600
+
+[cache.backend]
+type = "memory"        # "memory", "filesystem", or "s3"
 ```
 
-A minimal workflow that calls an external service and sends a notification:
+Run the server:
 
-```lisp
-(defworkflow process-alert [alert-id]
-  (let [details   (run-effect :fetch-alert {:id alert-id}
-                               :retry {:max-attempts 3
-                                       :base-delay-ms 500})
-        recipient (run-effect :lookup-oncall {:team (:team details)})]
-    (run-effect :send-notification {:to      recipient
-                                    :subject (str "Alert: " (:title details))
-                                    :body    (:description details)})))
+```
+$ ./target/release/gearwork --config gearwork.toml
 ```
 
-Register your activities and start the engine:
+Register a workflow over HTTP:
 
-```rust
-use gearwork::{Engine, EngineConfig, ActivityRegistry};
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let mut registry = ActivityRegistry::new();
-
-    registry.register("fetch-alert", |args| async move {
-        // Your implementation here
-        todo!()
-    });
-
-    registry.register("lookup-oncall", |args| async move {
-        todo!()
-    });
-
-    registry.register("send-notification", |args| async move {
-        todo!()
-    });
-
-    let engine = Engine::new(EngineConfig::default(), registry)?;
-    engine.run().await
-}
 ```
+$ curl -X POST localhost:8080/workflows \
+    -H 'content-type: application/json' \
+    -d '{"source": "(defworkflow greet [who] (run-activity :name \"gw/echo\" :args {:hello who}))"}'
+{"registered":["greet"]}
+```
+
+Start a run, passing arguments:
+
+```
+$ curl -X POST localhost:8080/workflows/greet/runs \
+    -H 'content-type: application/json' \
+    -d '{"args": {"who": "ada"}}'
+{"execution_id":"e1536d75-e258-411e-9f2e-7fc4a60eaf5f"}
+```
+
+Poll for the result:
+
+```
+$ curl localhost:8080/executions/e1536d75-e258-411e-9f2e-7fc4a60eaf5f
+{"execution_id":"e1536d75-...","workflow_id":"greet","status":"completed","result":{"hello":"ada"}}
+```
+
+The `gw/echo` activity is a built-in that returns its arguments — useful for a first smoke test. Real workflows call activities you define in config — see [Defining activities](#defining-activities).
 
 ---
 
-## Installation
+## Workflow language
 
-Add the dependency to your `Cargo.toml`:
+Workflows are Trongoscript: a homoiconic LISP with `let`, `if`, `do`, `when`, first-class functions, maps, vectors, and a standard library. Because a workflow is an AST that can be walked, rewritten, and serialized, the engine can pause it mid-flight by persisting the partially-reduced tree.
+
+### Defining a workflow
+
+```lisp
+(defworkflow name [param ...] body ...)
+(defworkflow name [param ...] :deadline-seconds 3600 body ...)
+```
+
+`defworkflow` registers a named, parameterized workflow. Parameters are bound from the argument map supplied when a run starts. One source file may define several workflows. The optional `:deadline-seconds` bounds each run end-to-end: a run still in flight when the deadline passes fails with a `deadline-exceeded` error.
+
+### Activities
+
+```lisp
+(run-activity
+  :name "SendEmail"
+  :args {:to "user@example.com" :subject "Hello"}
+  :cache-key "email-to-user"          ; optional — memoize the result
+  :ttl-seconds 3600                    ; optional — cache lifetime
+  :retry-policy {:initial-interval 1
+                 :backoff-coefficient 2.0
+                 :max-attempts 5
+                 :non-retryable ["bad-request"]}
+  :timeout-seconds 30                  ; optional — per attempt
+  :lease-seconds 60                    ; optional — queue tasks: worker lease length
+  :schedule-timeout-seconds 600)       ; optional — queue tasks: max unleased wait
+```
+
+`run-activity` is the durable side-effect boundary. Every invocation gets a stable id, is dispatched once, and has its result recorded in the event log. On replay the recorded result is substituted back in rather than re-running the side effect.
+
+### Timers
+
+```lisp
+(sleep-until :seconds 30)
+(sleep-until :timestamp "2026-07-01T00:00:00Z")
+```
+
+A sleep suspends the workflow and schedules a timer. When it fires the workflow resumes. Timers are recorded in the event log, so a sleep that should have elapsed while the server was down fires immediately on restart.
+
+### Error handling
+
+When an activity fails permanently — a non-retryable error, or retries exhausted — the engine substitutes an error literal in place of its result:
+
+```lisp
+{:error true :error-type "card-declined" :message "..."}
+```
+
+The workflow tests for it and routes accordingly:
+
+```lisp
+(let [result (run-activity :name "charge-card" :args {:amount 4200}
+                           :retry-policy {:max-attempts 5
+                                          :non-retryable ["card-declined"]})]
+  (if (get result :error)
+    (run-activity :name "record-failed-payment" :args {:reason (get result :error-type)})
+    (run-activity :name "fulfil-order"          :args {:charge-id (get result :id)})))
+```
+
+See [`examples/`](examples/) for sequential, parallel fan-out, and error-handling workflows.
+
+---
+
+## Defining activities
+
+A workflow calls activities by name; the `[activities]` section of the config defines what each name does. Every definition presents the same contract to the engine — take a task, return a result or a typed error — over one of four execution strategies:
 
 ```toml
-[dependencies]
-gearwork = "0.1"
+[activities.resize-image]
+type = "subprocess"                     # a fixed command template
+cmd  = "/usr/local/bin/resize"
+args = ["--quality", "80"]
+timeout_seconds = 60                    # default when the form sets none
+
+[activities.resize-image.retry_policy]  # default when the form sets none;
+maximum_attempts = 4                    # unset fields take the global defaults
+
+[activities.fetch-weather]
+type   = "http"                         # a fixed HTTP request
+method = "GET"                          # GET/HEAD/DELETE send :args as the query string;
+url    = "https://api.example.com/wx"   # other methods send :args as the JSON body
+# headers = { Authorization = "Bearer ..." }
+
+[activities.send-email]
+type  = "queue"                         # no in-process execution at all
+queue = "email"                         # external consumers poll this queue
+
+[activities."gw/echo"]
+type = "builtin"                        # implemented in Rust, registered in code
 ```
 
-Gearwork has no native system dependencies beyond what Rust's standard toolchain provides. The embedded Fjall storage engine compiles as a regular Rust dependency.
+**Subprocess.** The command and argv are fixed by the definition; the workflow's `:args` value arrives on the child's stdin as JSON, so workflow data never lands in argv. The child writes its JSON result to stdout and exits 0. A timeout kills the child.
 
-For CLI tooling:
+**HTTP.** The result is `{:status <code> :body <value>}`, with the body parsed as JSON when the response is JSON. A 4xx response (other than 408 and 429) fails as `http-client-error` and is never retried — re-sending a rejected request cannot succeed. Connection failures, 5xx, 408, and 429 retry under the activity's policy.
 
-```
-$ cargo install gearwork-cli
-```
+**Queue.** The task is enqueued and the workflow suspends. A consumer — in any language, possibly on another machine — long-polls `GET /queues/:queue/poll`, does the work, and posts the result back to `POST /activities/:id/complete` (or `/fail`). The engine reacts and resumes the workflow.
+
+Polling grants a **lease**, not ownership. The poll response carries `lease_seconds` (default 60, configurable per definition or per form via `:lease-seconds`) and `lease_expires_at`. A task that finishes within the lease never thinks about it; a longer-running worker extends its lease with `POST /activities/:id/heartbeat`. If the lease lapses, the worker is presumed dead: the engine reclaims the task, records a `worker-lost` failure, and the normal retry policy decides whether it is re-enqueued for another worker or fails permanently (in which case the task is preserved on `gw-errors`). A late `complete`/`fail` from a presumed-dead worker is rejected with `409 Conflict`. Leases are durable — a server restart re-arms every outstanding expiry from storage.
+
+A queue definition (or form) may also set `schedule_timeout_seconds` (`:schedule-timeout-seconds`): the longest a task may wait in its queue *unleased*. A task nobody polls in that window fails fast with a non-retryable `schedule-timeout` error instead of hanging the workflow — an unattended queue is usually a misconfiguration.
+
+**Builtin.** A Rust function registered on the dispatcher, run synchronously in the engine with nanoseconds of overhead. The binary pre-registers a few (`gw/echo`, `gw/invalidate-cache`); embedders add their own in code, and the TOML entry just declares the name.
+
+A definition may carry default `timeout_seconds`, `ttl_seconds`, `lease_seconds`, `schedule_timeout_seconds`, and a `retry_policy` table (`initial_interval_seconds`, `backoff_coefficient`, `maximum_interval_seconds`, `maximum_attempts`, `non_retryable_error_types`). Defaults apply when the `run-activity` form doesn't set its own; the form always wins when it does.
+
+Inline subprocesses remain available without a definition: a `(run-subprocess :cmd "..." :args [...])` form runs the command the workflow names directly. Use a definition when the command is fixed and only the data varies; use the inline form as the escape hatch.
+
+### Undefined names
+
+Calling an activity with no definition (and no registered builtin) is an error, not a silent enqueue. The activity fails immediately with a non-retryable `unknown-activity` error — the workflow sees the standard error literal and can route around it — and the task is preserved on the reserved `gw-errors` dead-letter queue, where `GET /queues/gw-errors/poll` shows exactly what was dropped and why. A typo in an activity name therefore surfaces on the first dispatch instead of hanging a workflow forever. Queue names starting with `gw-` are reserved for the engine.
 
 ---
 
-## Workflow Definitions
+## HTTP API
 
-Workflows are Trongoscript expressions — a LISP dialect with first-class functions, closures, macros, and a small standard library. The `defworkflow` form defines a named, durable workflow that the engine can execute, pause, and resume.
+| Method & path | Purpose |
+|---|---|
+| `POST /workflows` | Register `defworkflow` definitions, or run raw source once (optional `deadline_seconds`). |
+| `POST /workflows/:name/runs` | Start a run of a registered workflow with `{"args": {...}}`; `deadline_seconds` overrides the definition's. |
+| `GET /executions` | List executions: `?status=failed&workflow=greet&limit=50&cursor=...`, cursor-paginated. |
+| `GET /executions/:id` | Current status and, once complete, the result. |
+| `POST /executions/:id/cancel` | Cancel a run (`{"reason": "..."}` optional). `202` queues it; already-finished runs answer `409`. |
+| `GET /queues/:queue/poll` | Worker long-poll: returns a task (with a lease) or `204`. |
+| `POST /activities/:id/heartbeat` | Worker extends its lease; `{"cancelled": true}` tells it to halt. |
+| `POST /activities/:id/complete` | Worker reports a result: `{"result": ...}`. `409` if the lease lapsed. |
+| `POST /activities/:id/fail` | Worker reports a failure: `{"error": {"type": "...", "message": "..."}}`. `409` if the lease lapsed. |
+| `GET /healthz` | Liveness: `200` when the process is up. |
+| `GET /metrics` | Prometheus text format: executions by status, dispatch/completion/failure counters, activity latency, queue depth, outstanding leases, timer wheel size, engine channel depth. |
 
-### Basic Structure
+### Cancellation and deadlines
 
-```lisp
-(defworkflow fulfill-order [order-id]
-  (let [order   (run-effect :load-order {:id order-id}
-                             :retry {:max-attempts 5
-                                     :base-delay-ms 200
-                                     :max-delay-ms  10000})
-        _       (run-effect :reserve-inventory {:items (:items order)}
-                             :retry {:max-attempts 3
-                                     :non-retryable [:out-of-stock]})
-        payment (run-effect :charge-payment {:customer (:customer-id order)
-                                             :amount   (:total order)}
-                             :retry {:max-attempts 2
-                                     :non-retryable [:card-declined
-                                                     :insufficient-funds]})]
-    (if (:success payment)
-      (do
-        (run-effect :ship-order {:order-id order-id
-                                 :address  (:shipping-address order)})
-        (run-effect :send-receipt {:email (:email order)
-                                   :order order}))
-      (run-effect :cancel-order {:order-id order-id
-                                 :reason   (:failure-reason payment)}))))
-```
+`POST /executions/:id/cancel` stops a run: a `WorkflowCancelled` event is recorded and the residual simply stops being advanced. Cleanup is lazy — pending timers fire and find a finished run, queued tasks are dropped at the next poll, and a worker holding a lease learns from its heartbeat response (or the `409` on its result). In-flight synchronous activities (subprocess, HTTP) run to completion; their results are discarded.
 
-The `:non-retryable` list names error codes that the engine will not retry. A `:card-declined` response from your payment processor should not be retried — the outcome will not change. A network timeout might recover on the next attempt.
-
-### Timers and Scheduled Delays
-
-The `sleep-until` form pauses workflow execution until a specific instant. The timer is persisted in the event history, so a process restart does not lose the scheduled wakeup.
-
-```lisp
-(defworkflow trial-lifecycle [user-id trial-end-epoch]
-  (run-effect :send-trial-started {:user-id user-id})
-
-  ; Wait until three days before the trial ends
-  (sleep-until (- trial-end-epoch (* 3 24 60 60 1000)))
-  (run-effect :send-trial-ending-soon {:user-id user-id})
-
-  ; Wait for the actual end of the trial
-  (sleep-until trial-end-epoch)
-
-  (let [status (run-effect :check-subscription {:user-id user-id})]
-    (if (= (:state status) :active)
-      (run-effect :send-welcome-subscriber {:user-id user-id})
-      (run-effect :send-trial-expired {:user-id      user-id
-                                       :upgrade-url  (:upgrade-url status)}))))
-```
-
-`sleep-until` takes an epoch timestamp in milliseconds. The timer wheel persists and promotes the timer across layers as the deadline approaches, without cascading requeue spikes at the top of each interval.
-
-### Memoization with Cache Rules
-
-Activities that return stable results can declare cache policies using `:cache`. The cache key is derived from the activity name and its arguments.
-
-```lisp
-(defworkflow enrich-lead [lead-id]
-  ; Company data from a third-party API: cache for 24 hours in S3
-  (let [company (run-effect :fetch-company-data {:domain (:domain lead)}
-                             :cache {:backend :s3
-                                     :bucket  "gearwork-cache"
-                                     :ttl-s   86400})
-        ; Credit score: cache locally for 1 hour
-        credit  (run-effect :check-credit-score {:company-id (:id company)}
-                             :cache {:backend :local
-                                     :ttl-s   3600})
-        score   (+ (* 0.6 (:revenue-score company))
-                   (* 0.4 (:credit-rating credit)))]
-    (run-effect :update-lead-score {:lead-id lead-id :score score})))
-```
-
-The cache backend is resolved through Apache OpenDAL, so switching from local to S3 requires changing the `:backend` and `:bucket` keywords, not your application code.
-
-### Conditionals and Functional Composition
-
-Trongoscript provides standard `if`, `when`, and `do` forms. You can compose activity results with `map`, `filter`, `reduce`, and the rest of the standard library.
-
-```lisp
-(defworkflow sync-user-data [user-id sources]
-  (let [results  (map (fn [source]
-                        (run-effect :fetch-from-source {:user-id user-id
-                                                        :source  source}
-                                    :retry {:max-attempts 3
-                                            :base-delay-ms 1000}))
-                      sources)
-        failures (filter (fn [r] (not (:success r))) results)
-        merged   (reduce merge {} (map :data (filter :success results)))]
-    (when (not (empty? failures))
-      (run-effect :log-sync-failures {:user-id  user-id
-                                      :failures (map :source failures)}))
-    (run-effect :write-user-data {:user-id user-id :data merged})))
-```
-
----
-
-## Activity Types
-
-Gearwork organizes activities into three tiers. The tier determines where the activity code runs, not how you invoke it from a workflow — the `run-effect` form looks the same regardless.
-
-### Tier 1: In-Process Rust Functions
-
-Activities registered directly with the engine via `ActivityRegistry::register` run in the same process as the workflow engine. They have the lowest latency and can share memory with other in-process state. Use this tier for activities that need tight coupling with your application's data structures or that have strict latency requirements.
-
-The trade-off is isolation: a panic in a tier-1 activity requires robust panic handling to avoid destabilizing the engine process.
-
-### Tier 2: Polyglot Polling Workers
-
-External workers communicate with the engine over HTTP or gRPC by polling for tasks, executing them, and reporting results back. The engine does not need to know what language or runtime the worker uses. This tier is suitable for activities that must run in Python, Go, or another language, or for activities that you want to scale or deploy independently.
-
-Polling introduces latency proportional to your polling interval. Workers that go offline do not block workflow progress indefinitely — the retry policy handles timeouts and failures.
-
-### Tier 3: Async Subprocess Execution
-
-Gearwork can spawn OS subprocesses via Tokio and treat them as activities. This is useful for shell commands, compiled binaries, or legacy tools that you cannot wrap as polling workers. Subprocess activities inherit the engine's retry and timeout semantics.
+A workflow may bound itself end-to-end with `:deadline-seconds` on `defworkflow` (or `deadline_seconds` on the run request, which wins). When the deadline fires with the run still in flight, it fails with a `deadline-exceeded` error. Together with the per-attempt execution timeout and the queue-wait schedule timeout, every phase of a workflow's life is boundable: time waiting in queue, time executing one attempt, and time end-to-end. Deadlines survive restarts.
 
 ---
 
 ## Storage
 
-Gearwork uses Fjall as its default embedded storage engine. Fjall is a pure-Rust LSM-tree implementation with column-family isolation via Manifold-DB. Workflow event histories, timer records, and activity results all persist to the same on-disk store.
+Persistence is [Fjall](https://github.com/fjall-rs/fjall), a pure-Rust LSM-tree engine, embedded in-process. No database to provision or back up separately. State is split across column families: an append-only `history` event log, mutable `executions` records holding each workflow's residual AST, a `task_queues` partition for pending worker tasks, a `memoization` index, and a `workflows` registry of definitions.
 
-The engine uses event sourcing internally. When a workflow resumes after a crash, the engine replays the event history to reconstruct the AST residual — the partially evaluated workflow expression — and continues from where it left off. Activities that already completed are not re-executed; their results are replayed from the event log.
-
-There is no WAL separate from your application's storage stack. The Fjall instance is the authoritative state store.
+The event log is the source of truth. The mutable records are a cache of state derivable from it, kept so the engine does not replay from the beginning on every step.
 
 ---
 
-## Timer Scheduling
+## Timers
 
-The timer system uses a multi-layer wheel, moving from milliseconds through seconds, minutes, hours, and days. Each layer is implemented as a non-cascading BitWheel, meaning timers due in the next outer interval are promoted into the inner wheel in bulk at interval boundaries. This avoids the burst-and-pause behavior that cascading timer wheels produce when many long-scheduled timers become ready simultaneously.
-
-All scheduled timers write to the event history at creation time. If the process restarts before a timer fires, the engine recovers pending timers from the event log during startup and reinserts them into the wheel. You do not need to track timer state at the application level.
+The timer system is a hierarchical, non-cascading wheel: three levels of increasing granularity (10 ms slots up through ~10-minute slots) plus an overflow map for the far future. Insertion and per-tick cost are O(1); a timer cascades down at most once per level as its deadline approaches. The wheel is an in-memory cache — durability comes from the event log, and the wheel is rebuilt from it at startup. A load test drives 100,000 timers through it and confirms each fires exactly once.
 
 ---
 
 ## Memoization
 
-Activity memoization is handled through Apache OpenDAL, a unified storage abstraction that supports local filesystem, S3-compatible object stores, Google Cloud Storage, Azure Blob Storage, and Redis, among others.
-
-Cache policies are expressed inline on `run-effect` calls using `:cache` keyword arguments. The cache key is deterministically derived from the activity name and the serialized arguments, so the same logical call with the same inputs will hit the same cache entry.
-
-TTLs are enforced by OpenDAL's backend when the backend supports it natively (Redis, for example) or by Gearwork at read time for backends that do not (local filesystem). A cache miss causes the activity to execute and the result to be written back to the cache.
+Activity results can be cached through [Apache OpenDAL](https://opendal.apache.org), which fronts in-memory, filesystem, and S3 storage behind one interface. Set a `:cache-key` on an activity and its result is stored; a later run with the same key returns the cached value instead of re-executing. TTL is embedded in the stored payload, so it works uniformly across backends. The caching backend is chosen in config and the workflow code never changes when it does.
 
 ---
 
-## Trade-offs and Limitations
+## Configuration
 
-Gearwork is a single-server engine. That is the source of its operational simplicity and the source of its constraints.
+```toml
+data_dir  = "./gearwork-data"          # required: Fjall keyspace location
+bind_addr = "127.0.0.1:8080"           # default shown
 
-**There is no built-in replication.** If the machine running Gearwork fails and you have not arranged for backup or replication of the Fjall data directory, you lose your workflow history. For many deployments, a daily snapshot to object storage and a recovery time objective measured in minutes is acceptable. For workloads requiring near-zero RTO, you will need additional infrastructure.
+[cache]
+default_ttl_seconds = 3600
 
-**Throughput scales vertically, not horizontally.** All workflow execution runs in a single process. You can saturate a large multi-core machine, but you cannot shard workflows across multiple Gearwork instances in the current version. Systems that need to process hundreds of thousands of concurrent workflows may outgrow this model.
+# One of:
+[cache.backend]
+type = "memory"
 
-**Trongoscript is not a general-purpose language.** It is a workflow definition language. Standard library coverage is intentional and bounded — you will not find a full HTTP client or cryptography library in Trongoscript. Side-effecting operations belong in activities, not in workflow expressions.
+# [cache.backend]
+# type = "filesystem"
+# root = "/var/cache/gearwork"
 
-**The partial evaluation model assumes workflow functions are pure.** The engine eagerly evaluates static subexpressions in arbitrary order. If you introduce side effects in non-activity positions — for example, in a `let` binding that performs I/O directly rather than through `run-effect` — you will get incorrect behavior that is difficult to diagnose. The model is sound as long as you respect the activity boundary.
+# [cache.backend]
+# type   = "s3"
+# bucket = "my-cache-bucket"
+# region = "us-east-1"
+# prefix = "gearwork/"                  # optional
 
-**Subprocess activities inherit process resource limits.** A tier-3 activity that spawns a subprocess can exhaust file descriptors, memory, or disk on the same machine as the engine. Plan resource limits accordingly.
+# Activity definitions — see "Defining activities" above.
+# [activities.send-email]
+# type  = "queue"
+# queue = "email"
+```
+
+Config is validated at startup — an empty data directory or a malformed S3 bucket name fails fast with a clear message rather than panicking minutes in. Logging is controlled by `RUST_LOG` (e.g. `RUST_LOG=gearwork=debug`).
 
 ---
 
-## Contributing
-
-Contributions are welcome. Before opening a pull request, please check the open issues to see whether your change is already under discussion.
-
-For bug reports, include the Gearwork version, your Rust toolchain version (`rustc --version`), and a minimal reproducible case. For workflow language questions, note whether the issue is in the Trongoscript interpreter or in the Gearwork workflow layer built on top of it.
-
-The Trongoscript interpreter lives in `external/trongoscript` as a standalone crate. Changes to the interpreter that are not specific to Gearwork's use case may be more appropriate as contributions to that crate directly.
-
-Run the test suite with:
+## Workspace layout
 
 ```
-$ cargo test --workspace
+gearwork              binary: config, startup, signal handling
+gearwork-api          HTTP server (axum): submission, status, worker polling
+gearwork-engine       partial evaluator, dispatch, timers, retries, runtime
+gearwork-storage      Fjall-backed event-sourced storage
+external/trongoscript the workflow language (parser, evaluator, stdlib)
 ```
+
+---
+
+## Trade-offs and limitations
+
+Gearwork is a single-server design. There is no built-in replication or failover; durability is local-disk durability via Fjall's write-ahead log. If you need to survive the loss of the machine, put the data directory on replicated storage or run a standby.
+
+Upper-level timer-wheel granularity is coarse by design: a multi-hour sleep fires within a window near its deadline, not to the millisecond. Workflow scheduling does not need sub-second precision at day scale, and the coarser slots are what keep the wheel O(1).
 
 ---
 
 ## License
 
-Licensed under either of:
+Licensed under either of MIT or Apache-2.0 at your option.
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
+Copyright (c) 2026 Durable Programming, LLC.
