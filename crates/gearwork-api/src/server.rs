@@ -12,7 +12,7 @@ use tower_http::trace::TraceLayer;
 use crate::auth::auth_layer;
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::{batch, cron, ops, worker, workflow};
+use crate::{activity, batch, cron, ops, worker, workflow};
 
 /// Builds the full route table: client-facing workflow routes, the
 /// worker-facing polling routes, and the operational endpoints, with a
@@ -26,10 +26,12 @@ pub fn router(state: AppState, api_token: Option<Arc<String>>) -> Router {
         .route("/metrics", get(ops::metrics))
         .route("/workflows", post(workflow::submit))
         .route("/workflows/:name/runs", post(workflow::run_named))
+        .route("/activities", get(activity::list_activities))
         .route("/executions", get(workflow::list_executions))
         .route("/executions/:id", get(workflow::get_execution))
         .route("/executions/:id/cancel", post(workflow::cancel_execution))
         .route("/executions/:id/wait", get(workflow::wait_execution))
+        .route("/executions/:id/activities", get(activity::list_execution_activities))
         .route("/executions/:id/results", get(workflow::list_results))
         .route("/executions/:id/results/:key", get(workflow::get_result))
         .route("/queues/:queue_name/poll", get(worker::poll))
@@ -38,6 +40,7 @@ pub fn router(state: AppState, api_token: Option<Arc<String>>) -> Router {
         .route("/activities/:activity_id/heartbeat", post(worker::heartbeat))
         .route("/activities/:activity_id/complete", post(worker::complete))
         .route("/activities/:activity_id/fail", post(worker::fail))
+        .route("/activities/:activity_id/log", post(activity::append_log).get(activity::get_log))
         .route("/batches", post(batch::start_batch))
         .route("/batches/:batch_id", get(batch::get_batch))
         .route("/batches/:batch_id/results", get(batch::get_batch_results))

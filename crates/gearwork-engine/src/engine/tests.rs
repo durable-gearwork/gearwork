@@ -173,6 +173,9 @@ fn registry_with_policy(name: &str, policy: RetryPolicy) -> ActivityRegistry {
                 lease_seconds: None,
                 schedule_timeout_seconds: None,
                 retry_policy: Some(policy),
+                rate_limit: None,
+                concurrency_limit: None,
+                auto_cache: None,
             },
         )
         .expect("insert");

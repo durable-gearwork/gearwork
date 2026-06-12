@@ -248,6 +248,7 @@ impl WorkflowRuntime {
 
         let execution_id = task.execution_id;
         let activity_id = task.activity_id;
+        let attempt = task.attempt;
         let cache_task = task.clone();
         match self.dispatcher.dispatch(task).await? {
             ActivityDispatchOutcome::Immediate(value) => {
@@ -282,6 +283,18 @@ impl WorkflowRuntime {
                     self.arm_schedule_timeout(execution_id, activity_id, enqueued_at_nanos, secs)
                         .await?;
                 }
+                Ok(false)
+            }
+            ActivityDispatchOutcome::RateLimited { retry_after } => {
+                // Re-use the retry timer path: same attempt number, so the
+                // re-dispatch does not count as a failure attempt.
+                self.schedule_retry(execution_id, activity_id, attempt, retry_after)
+                    .await?;
+                Ok(false)
+            }
+            ActivityDispatchOutcome::ConcurrencyLimited { retry_after } => {
+                self.schedule_retry(execution_id, activity_id, attempt, retry_after)
+                    .await?;
                 Ok(false)
             }
         }

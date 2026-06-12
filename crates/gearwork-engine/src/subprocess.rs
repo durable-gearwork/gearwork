@@ -210,6 +210,8 @@ mod tests {
             lease_seconds: None,
             schedule_timeout_seconds: None,
             attempt: 0,
+            rate_key: None,
+            concurrency_key: None,
         }
     }
 

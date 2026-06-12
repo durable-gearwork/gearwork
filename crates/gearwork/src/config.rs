@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use gearwork_engine::{ActivityDefinition, CacheConfig};
+use gearwork_engine::{ActivityDefinition, CacheConfig, RateLimitPolicy};
 
 /// The top-level server configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -39,6 +39,21 @@ pub struct Config {
     /// ```
     #[serde(default)]
     pub activities: HashMap<String, ActivityDefinition>,
+    /// Named rate-limit buckets. Each bucket specifies how many dispatches
+    /// are allowed per time window. Activities reference a bucket by setting
+    /// `rate_limit_key` in their definition or `:rate-key` at the call site.
+    ///
+    /// ```toml
+    /// [rate_limits.send-email]
+    /// max_per_window = 100
+    /// window_seconds = 60
+    ///
+    /// [rate_limits.external-api]
+    /// max_per_window = 10
+    /// window_seconds = 1
+    /// ```
+    #[serde(default)]
+    pub rate_limits: HashMap<String, RateLimitPolicy>,
 }
 
 fn default_bind() -> SocketAddr {
@@ -118,6 +133,7 @@ mod tests {
             api_token: None,
             cache: gearwork_engine::CacheConfig::default(),
             activities: HashMap::new(),
+            rate_limits: HashMap::new(),
         };
         assert!(cfg.validate().is_ok());
     }
@@ -130,6 +146,7 @@ mod tests {
             api_token: None,
             cache: gearwork_engine::CacheConfig::default(),
             activities: HashMap::new(),
+            rate_limits: HashMap::new(),
         };
         assert!(cfg.validate().is_err());
     }

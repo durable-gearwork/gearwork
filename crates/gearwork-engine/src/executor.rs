@@ -105,6 +105,8 @@ mod tests {
             timeout_seconds: None,
             lease_seconds: None,
             schedule_timeout_seconds: None,
+            rate_key: None,
+            concurrency_key: None,
             attempt: 0,
         }
     }

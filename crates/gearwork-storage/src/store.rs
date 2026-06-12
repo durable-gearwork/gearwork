@@ -26,6 +26,9 @@ use crate::state::ExecutionState;
 /// - `workflows`       — registered workflow definitions keyed by name.
 /// - `results`         — named intermediate/final results saved by `save-result`.
 /// - `cron_schedules`  — registered cron schedule definitions keyed by name.
+/// - `activity_index`  — one [`ActivityRecord`] per activity invocation, keyed by activity id.
+///
+/// [`ActivityRecord`]: crate::activity_index::ActivityRecord
 #[derive(Clone)]
 pub struct Store {
     keyspace: Keyspace,
@@ -36,6 +39,7 @@ pub struct Store {
     workflows: PartitionHandle,
     results: PartitionHandle,
     cron_schedules: PartitionHandle,
+    activity_index: PartitionHandle,
     /// Best-effort cache of the next sequence number per recently-touched
     /// execution, so the common append path skips a range scan. Correctness
     /// never depends on it — a miss falls back to reading the log tail.
@@ -84,7 +88,8 @@ impl Store {
         let memoization = keyspace.open_partition("memoization", opts.clone())?;
         let workflows = keyspace.open_partition("workflows", opts.clone())?;
         let results = keyspace.open_partition("results", opts.clone())?;
-        let cron_schedules = keyspace.open_partition("cron_schedules", opts)?;
+        let cron_schedules = keyspace.open_partition("cron_schedules", opts.clone())?;
+        let activity_index = keyspace.open_partition("activity_index", opts)?;
 
         Ok(Self {
             keyspace,
@@ -95,6 +100,7 @@ impl Store {
             workflows,
             results,
             cron_schedules,
+            activity_index,
             seq_hint: Arc::new(dashmap_shim::Map::new()),
         })
     }
@@ -119,6 +125,11 @@ impl Store {
     /// `save-result` keyed by `(execution_id, key_utf8)`.
     pub fn results(&self) -> &PartitionHandle {
         &self.results
+    }
+
+    /// The `activity_index` partition handle.
+    pub fn activity_index(&self) -> &PartitionHandle {
+        &self.activity_index
     }
 
     /// Stores a workflow definition's serialized bytes under `name`.

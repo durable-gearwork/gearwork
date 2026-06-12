@@ -9,6 +9,7 @@
 //! directly (workflow submission). All the real work of advancing a workflow
 //! happens in the engine loop, not in a request handler.
 
+pub mod activity;
 pub mod auth;
 pub mod batch;
 pub mod cron;

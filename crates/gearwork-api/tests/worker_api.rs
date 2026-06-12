@@ -22,7 +22,7 @@ fn setup() -> (
     let dir = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(Store::open(dir.path()).expect("open"));
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    let state = gearwork_api::AppState::new(store.clone(), tx);
+    let state = gearwork_api::AppState::new(store.clone(), tx, dir.path().join("logs"));
     (dir, store, rx, state)
 }
 
@@ -620,7 +620,7 @@ async fn wait_returns_immediately_for_completed_execution() {
         )
         .expect("append");
 
-    let state = gearwork_api::AppState::new(store, tx);
+    let state = gearwork_api::AppState::new(store, tx, dir.path().join("logs"));
     let app = gearwork_api::router(state, None);
 
     // The wait endpoint should return 200 immediately for an already-done run.

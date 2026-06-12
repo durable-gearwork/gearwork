@@ -12,6 +12,7 @@
 
 #![deny(clippy::unwrap_used)]
 
+pub mod activity_index;
 pub mod ast_codec;
 pub mod error;
 pub mod event;
@@ -22,6 +23,7 @@ pub mod queue;
 pub mod state;
 pub mod store;
 
+pub use activity_index::{ActivityPage, ActivityRecord, ActivityStatus};
 pub use error::StorageError;
 pub use event::{ActivityError, WorkflowEvent};
 pub use id::{ExecutionId, SequenceNumber};

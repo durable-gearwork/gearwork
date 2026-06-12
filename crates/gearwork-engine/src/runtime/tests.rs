@@ -173,6 +173,9 @@ fn queue_def() -> crate::definition::ActivityDefinition {
         lease_seconds: None,
         schedule_timeout_seconds: None,
         retry_policy: None,
+        auto_cache: None,
+        rate_limit: None,
+        concurrency_limit: None,
     }
 }
 

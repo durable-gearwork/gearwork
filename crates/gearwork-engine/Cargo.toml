@@ -24,6 +24,7 @@ async-trait.workspace = true
 opendal.workspace = true
 reqwest.workspace = true
 cron.workspace = true
+twox-hash.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

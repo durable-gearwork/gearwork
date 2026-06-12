@@ -1,5 +1,6 @@
 //! Shared state threaded through every handler.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use metrics_exporter_prometheus::PrometheusHandle;
@@ -66,18 +67,23 @@ pub struct AppState {
     /// terminal state triggers a broadcast; waiters then check their own
     /// execution's status.
     pub completion_notifier: CompletionNotifier,
+    /// Directory where activity log files are stored. Layout:
+    /// `<log_dir>/<xx>/<uuid>` where `xx` is the first two hex chars of the
+    /// log id UUID.
+    pub log_dir: Arc<PathBuf>,
 }
 
 impl AppState {
-    /// Builds worker-facing state from a store and a runtime notification sender.
-    /// Workflow submission is unavailable until a runtime is attached.
-    pub fn new(store: Arc<Store>, engine_tx: Sender<EngineEvent>) -> Self {
+    /// Builds worker-facing state from a store, a runtime notification sender,
+    /// and the directory where activity log files will be written.
+    pub fn new(store: Arc<Store>, engine_tx: Sender<EngineEvent>, log_dir: PathBuf) -> Self {
         Self {
             store,
             engine_tx,
             runtime: None,
             metrics: None,
             completion_notifier: CompletionNotifier::default(),
+            log_dir: Arc::new(log_dir),
         }
     }
 

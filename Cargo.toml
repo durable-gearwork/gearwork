@@ -63,6 +63,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.17", default-features = false }
 
+# Fast non-cryptographic hashing (used for auto-cache key derivation).
+twox-hash = "2"
+
 # Testing.
 tempfile = "3"
 proptest = "1.4"

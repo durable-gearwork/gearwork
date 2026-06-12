@@ -89,6 +89,18 @@ pub struct ActivityTask {
     pub schedule_timeout_seconds: Option<u64>,
     /// The current attempt number. 0 is the initial execution.
     pub attempt: u32,
+    /// The rate-limit bucket key to acquire a token from before dispatching.
+    /// `None` means no rate limiting applies to this task. When present but
+    /// no bucket with this key is registered in the dispatcher's
+    /// [`RateLimiter`](crate::rate_limit::RateLimiter), the call proceeds
+    /// unconditionally.
+    #[serde(default)]
+    pub rate_key: Option<String>,
+    /// The concurrency-limit bucket key. When present, the dispatcher acquires
+    /// one slot from the [`ConcurrencyLimiter`](crate::rate_limit::ConcurrencyLimiter)
+    /// before running the activity. Only applies to synchronous tiers.
+    #[serde(default)]
+    pub concurrency_key: Option<String>,
 }
 
 /// Reads the keyword arguments out of a `(run-activity :k v ...)` list.
@@ -268,6 +280,26 @@ pub fn parse_activity_form(
         None => None,
     };
 
+    let rate_key = match kwargs.get("rate-key") {
+        Some(Expr::String(s)) => Some(s.clone()),
+        Some(other) => {
+            return Err(EngineError::MalformedActivity(format!(
+                ":rate-key must be a string, got {other}"
+            )))
+        }
+        None => None,
+    };
+
+    let concurrency_key = match kwargs.get("concurrency-key") {
+        Some(Expr::String(s)) => Some(s.clone()),
+        Some(other) => {
+            return Err(EngineError::MalformedActivity(format!(
+                ":concurrency-key must be a string, got {other}"
+            )))
+        }
+        None => None,
+    };
+
     Ok(Some(ActivityTask {
         activity_id,
         execution_id,
@@ -281,6 +313,8 @@ pub fn parse_activity_form(
         lease_seconds,
         schedule_timeout_seconds,
         attempt: 0,
+        rate_key,
+        concurrency_key,
     }))
 }
 

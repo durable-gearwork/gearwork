@@ -10,7 +10,9 @@
 use trongoscript::eval::{Context, EvalConfig};
 use uuid::Uuid;
 
-use gearwork_storage::{ExecutionId, ExecutionStatus, Store, WorkflowEvent};
+use chrono::Utc;
+
+use gearwork_storage::{ActivityRecord, ActivityStatus, ExecutionId, ExecutionStatus, Store, WorkflowEvent};
 
 use crate::context::restore_context;
 use crate::definition::ActivityRegistry;
@@ -112,6 +114,17 @@ pub async fn residualize(
                     args: task.args.clone(),
                 },
             )?;
+            let now = Utc::now();
+            store.put_activity_record(&ActivityRecord {
+                activity_id: task.activity_id,
+                execution_id: *execution_id,
+                name: task.name.clone(),
+                args: task.args.clone(),
+                status: ActivityStatus::Scheduled,
+                scheduled_at: now,
+                updated_at: now,
+                log_id: None,
+            })?;
             newly_dispatched.push(task);
         }
         Ok(ResidualizeOutcome::Suspended {

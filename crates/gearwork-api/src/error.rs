@@ -27,6 +27,10 @@ pub enum ApiError {
     /// The runtime notification channel is closed — the engine has shut down.
     #[error("engine unavailable")]
     EngineUnavailable,
+
+    /// An unexpected server-side failure (I/O error, etc.).
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 impl IntoResponse for ApiError {
@@ -36,7 +40,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::EngineUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-            ApiError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::Storage(_) | ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = Json(serde_json::json!({ "error": self.to_string() }));
         (status, body).into_response()

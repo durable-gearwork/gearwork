@@ -16,7 +16,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use gearwork_engine::{EngineEvent, DEFAULT_LEASE_SECONDS};
-use gearwork_storage::{ActivityError, ExecutionStatus, LeaseRecord, Store, WorkflowEvent};
+use gearwork_storage::{ActivityError, ActivityStatus, ExecutionStatus, LeaseRecord, Store, WorkflowEvent};
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -75,6 +75,11 @@ pub async fn poll(
                 expires_at,
             },
         )?;
+        if let Some(mut record) = state.store.get_activity_record(task.activity_id)? {
+            record.status = ActivityStatus::Running;
+            record.updated_at = Utc::now();
+            state.store.put_activity_record(&record)?;
+        }
         state
             .engine_tx
             .send(EngineEvent::ActivityLeased {
@@ -224,6 +229,11 @@ pub async fn complete(
         },
     )?;
     state.store.complete_task(activity_id)?;
+    if let Some(mut record) = state.store.get_activity_record(activity_id)? {
+        record.status = ActivityStatus::Completed;
+        record.updated_at = Utc::now();
+        state.store.put_activity_record(&record)?;
+    }
 
     state
         .engine_tx
@@ -295,6 +305,11 @@ pub async fn fail(
         },
     )?;
     state.store.fail_task(activity_id)?;
+    if let Some(mut record) = state.store.get_activity_record(activity_id)? {
+        record.status = ActivityStatus::Failed;
+        record.updated_at = Utc::now();
+        state.store.put_activity_record(&record)?;
+    }
 
     state
         .engine_tx

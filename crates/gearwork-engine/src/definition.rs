@@ -18,6 +18,9 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+/// TTL used when `auto_cache` is enabled but no explicit `ttl_seconds` is set.
+pub const AUTO_CACHE_DEFAULT_TTL: u64 = 3600;
+
 /// Queue names starting with this prefix are reserved for the engine itself
 /// (e.g. the `gw-errors` dead-letter queue).
 pub const RESERVED_QUEUE_PREFIX: &str = "gw-";
@@ -76,6 +79,30 @@ pub enum ActivitySpec {
     },
 }
 
+/// Configuration for automatic cache-key derivation on an activity.
+///
+/// When present on an [`ActivityDefinition`], the dispatcher computes a cache
+/// key from `XXH3(activity_name + canonical_args)` before each dispatch. A
+/// `:cache-key` supplied at the call site overrides this and auto_cache is
+/// skipped for that invocation.
+///
+/// ```toml
+/// [activities.fetch-user]
+/// type = "http"
+/// url = "https://api.example.com/users"
+/// auto_cache = { ttl_seconds = 7200 }
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoCacheConfig {
+    /// How long the cached result is valid, in seconds. Defaults to 3600.
+    #[serde(default = "default_auto_cache_ttl")]
+    pub ttl_seconds: u64,
+}
+
+fn default_auto_cache_ttl() -> u64 {
+    AUTO_CACHE_DEFAULT_TTL
+}
+
 fn default_method() -> String {
     "GET".to_string()
 }
@@ -111,6 +138,24 @@ pub struct ActivityDefinition {
     /// Omitted fields fall back to the global [`RetryPolicy`] defaults.
     #[serde(default)]
     pub retry_policy: Option<crate::retry::RetryPolicy>,
+    /// When set, the dispatcher automatically derives a cache key from the
+    /// activity name and a canonical hash of the args (sorted map keys +
+    /// XXH3), using this config's TTL. An explicit `:cache-key` on the call
+    /// site takes priority and auto_cache is ignored for that invocation.
+    #[serde(default)]
+    pub auto_cache: Option<AutoCacheConfig>,
+    /// Optional rate limit for this activity. When set, the dispatcher
+    /// acquires a token from the named bucket before running the activity.
+    /// The bucket key defaults to the activity name; a `:rate-key` on the
+    /// call site can override it (e.g. to scope limits per-tenant).
+    #[serde(default)]
+    pub rate_limit: Option<crate::rate_limit::RateLimitPolicy>,
+    /// Optional concurrency limit for synchronous tiers (builtin, subprocess,
+    /// HTTP). When set, at most `max_concurrent` dispatches may be in-flight
+    /// at once. The bucket key defaults to the activity name; a
+    /// `:concurrency-key` on the call site can override it.
+    #[serde(default)]
+    pub concurrency_limit: Option<crate::rate_limit::ConcurrencyPolicy>,
 }
 
 impl ActivityDefinition {
@@ -310,6 +355,9 @@ mod tests {
                 lease_seconds: None,
                 schedule_timeout_seconds: None,
                 retry_policy: None,
+                rate_limit: None,
+                concurrency_limit: None,
+                auto_cache: None,
             };
             assert!(def.validate(name).is_err(), "{name} should fail validation");
         }
@@ -327,6 +375,9 @@ mod tests {
             lease_seconds: None,
             schedule_timeout_seconds: None,
             retry_policy: None,
+            rate_limit: None,
+            concurrency_limit: None,
+            auto_cache: None,
         };
         assert!(reg.insert("x", bad).is_err());
         assert!(reg.is_empty());
@@ -340,6 +391,9 @@ mod tests {
             lease_seconds: None,
             schedule_timeout_seconds: None,
             retry_policy: None,
+            rate_limit: None,
+            concurrency_limit: None,
+            auto_cache: None,
         };
         reg.insert("send-email", good).expect("insert");
         assert!(reg.contains("send-email"));

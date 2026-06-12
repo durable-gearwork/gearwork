@@ -21,12 +21,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use gearwork_storage::memo_index::MemoIndexEntry;
 use gearwork_storage::{QueuedTask, Store};
 
+use twox_hash::xxhash3_64::Hasher as XxHash3_64;
+
 use crate::activity::{ActivityError, ActivityKind, ActivityTask};
 use crate::definition::{ActivityRegistry, ActivitySpec};
 use crate::error::EngineError;
 use crate::executor::{ActivityExecutor, BuiltinExecutor};
 use crate::http::HttpExecutor;
 use crate::memo::MemoStore;
+use crate::rate_limit::{ConcurrencyGuard, ConcurrencyLimiter, RateLimiter};
 use crate::subprocess::SubprocessExecutor;
 
 /// The dead-letter queue. A task whose name has no definition lands here, so an
@@ -53,6 +56,62 @@ pub enum ActivityDispatchOutcome {
         /// fail a later re-enqueue of the same activity.
         enqueued_at_nanos: u128,
     },
+    /// The activity's rate-limit bucket was exhausted. The runtime should
+    /// re-dispatch after `retry_after` has elapsed.
+    RateLimited {
+        /// How long to wait before retrying.
+        retry_after: std::time::Duration,
+    },
+    /// All concurrency slots for this activity are occupied. The runtime should
+    /// re-dispatch after `retry_after` has elapsed.
+    ConcurrencyLimited {
+        /// How long to wait before retrying.
+        retry_after: std::time::Duration,
+    },
+}
+
+/// Produces a stable, content-derived cache key for an activity invocation.
+///
+/// The key is `format!("{:016x}", XXH3_64(canonical))` where `canonical` is
+/// `"<name>\0<sorted_json_args>"`. Map keys are sorted recursively so
+/// `{"b":1,"a":2}` and `{"a":2,"b":1}` hash identically. The `\0` separator
+/// prevents a name that ends with a JSON prefix from colliding with a
+/// differently-named activity whose args produce the same suffix.
+pub fn derive_cache_key(name: &str, args: &serde_json::Value) -> String {
+    let canonical_args = canonical_json(args);
+    let mut input = String::with_capacity(name.len() + 1 + canonical_args.len());
+    input.push_str(name);
+    input.push('\0');
+    input.push_str(&canonical_args);
+    let hash = XxHash3_64::oneshot(input.as_bytes());
+    format!("{hash:016x}")
+}
+
+/// Serializes a JSON value to a compact, deterministic string with map keys
+/// sorted at every level.
+fn canonical_json(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut pairs: Vec<_> = map.iter().collect();
+            pairs.sort_by_key(|(k, _)| k.as_str());
+            let inner: Vec<String> = pairs
+                .into_iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::Value::String(k.clone()),
+                        canonical_json(v)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        serde_json::Value::Array(arr) => {
+            let inner: Vec<String> = arr.iter().map(canonical_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        other => other.to_string(),
+    }
 }
 
 /// Routes tasks to builtins, the subprocess tier, HTTP, or a worker queue,
@@ -65,6 +124,8 @@ pub struct ActivityDispatcher {
     registry: ActivityRegistry,
     store: Arc<Store>,
     memo: Option<MemoStore>,
+    rate_limiter: Option<RateLimiter>,
+    concurrency_limiter: Option<ConcurrencyLimiter>,
 }
 
 impl ActivityDispatcher {
@@ -78,6 +139,8 @@ impl ActivityDispatcher {
             registry: ActivityRegistry::new(),
             store,
             memo: None,
+            rate_limiter: None,
+            concurrency_limiter: None,
         }
     }
 
@@ -98,6 +161,21 @@ impl ActivityDispatcher {
     /// cache writes after a synchronous result.
     pub fn with_memo(mut self, memo: MemoStore) -> Self {
         self.memo = Some(memo);
+        self
+    }
+
+    /// Attaches a rate limiter. When set, any activity whose definition (or
+    /// call site) names a rate-limit key will be checked before dispatch.
+    pub fn with_rate_limiter(mut self, limiter: RateLimiter) -> Self {
+        self.rate_limiter = Some(limiter);
+        self
+    }
+
+    /// Attaches a concurrency limiter. When set, any synchronous-tier activity
+    /// whose definition (or call site) names a concurrency key will be checked
+    /// before dispatch.
+    pub fn with_concurrency_limiter(mut self, limiter: ConcurrencyLimiter) -> Self {
+        self.concurrency_limiter = Some(limiter);
         self
     }
 
@@ -151,11 +229,12 @@ impl ActivityDispatcher {
         }
 
         // Inline subprocess tier: the workflow supplied the command itself.
+        // No definition exists here, so no concurrency limit applies.
         if task.kind == ActivityKind::Subprocess {
             metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "subprocess").increment(1);
             let started = std::time::Instant::now();
             let result = self.subprocess.execute(&task).await;
-            return self.finish_immediate(&task, result, started).await;
+            return self.finish_immediate(&task, result, started, None).await;
         }
 
         // Builtins registered in code win over definitions: an embedder's Rust
@@ -164,7 +243,7 @@ impl ActivityDispatcher {
             metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "builtin").increment(1);
             let started = std::time::Instant::now();
             let result = self.builtins.execute(&task).await;
-            return self.finish_immediate(&task, result, started).await;
+            return self.finish_immediate(&task, result, started, None).await;
         }
 
         let Some(def) = self.registry.get(&task.name).cloned() else {
@@ -196,6 +275,84 @@ impl ActivityDispatcher {
             task.schedule_timeout_seconds = def.schedule_timeout_seconds;
         }
 
+        // Auto-cache: if the definition has auto_cache set and the call site
+        // did not supply an explicit :cache-key, derive one from XXH3 of the
+        // activity name + canonical args. Also propagate the TTL if none was
+        // set at the call site.
+        if task.cache_key.is_none() {
+            if let Some(ac) = &def.auto_cache {
+                task.cache_key = Some(derive_cache_key(&task.name, &task.args));
+                if task.ttl_seconds.is_none() {
+                    task.ttl_seconds = Some(ac.ttl_seconds);
+                }
+            }
+        }
+
+        // Rate-limit check: if the definition declares a limit (or the call
+        // site supplied a :rate-key), attempt to acquire a token. On a miss
+        // return RateLimited so the runtime can re-dispatch after the window
+        // resets without recording a failure in the workflow's history.
+        if let Some(limiter) = &self.rate_limiter {
+            // Call-site key takes priority; fall back to the activity name
+            // when the definition has a rate_limit configured.
+            let effective_key = task
+                .rate_key
+                .as_deref()
+                .or_else(|| def.rate_limit.as_ref().map(|_| task.name.as_str()));
+            if let Some(key) = effective_key {
+                if let Some(retry_after) = limiter.try_acquire(key) {
+                    metrics::counter!(
+                        "gearwork_activity_rate_limited_total",
+                        "name" => task.name.clone()
+                    )
+                    .increment(1);
+                    tracing::debug!(
+                        name = %task.name, key, ?retry_after,
+                        "activity rate-limited; deferring dispatch"
+                    );
+                    return Ok(ActivityDispatchOutcome::RateLimited { retry_after });
+                }
+            }
+        }
+
+        // Concurrency check: applies only to synchronous tiers. The guard is
+        // held until finish_immediate returns so the slot is not freed until
+        // the result is fully recorded. Queue-backed activities are not limited
+        // here (the external workers are the natural concurrency boundary).
+        let concurrency_guard: Option<ConcurrencyGuard> =
+            if let Some(limiter) = &self.concurrency_limiter {
+                let effective_key = task
+                    .concurrency_key
+                    .as_deref()
+                    .or_else(|| def.concurrency_limit.as_ref().map(|_| task.name.as_str()));
+                if let Some(key) = effective_key {
+                    match limiter.try_acquire(key) {
+                        Some(guard) => Some(guard),
+                        None => {
+                            metrics::counter!(
+                                "gearwork_activity_concurrency_limited_total",
+                                "name" => task.name.clone()
+                            )
+                            .increment(1);
+                            tracing::debug!(
+                                name = %task.name, key,
+                                "activity concurrency-limited; deferring dispatch"
+                            );
+                            // Short fixed backoff — slots free as in-flight work
+                            // completes, so 50 ms is enough to avoid a spin-loop
+                            // while not stalling the workflow for long.
+                            return Ok(ActivityDispatchOutcome::ConcurrencyLimited {
+                                retry_after: Duration::from_millis(50),
+                            });
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         let started = std::time::Instant::now();
         match &def.spec {
             // Declared as a builtin but absent from the code registry (checked
@@ -204,12 +361,12 @@ impl ActivityDispatcher {
             ActivitySpec::Builtin => {
                 metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "builtin").increment(1);
                 let result = self.builtins.execute(&task).await;
-                self.finish_immediate(&task, result, started).await
+                self.finish_immediate(&task, result, started, concurrency_guard).await
             }
             ActivitySpec::Subprocess { cmd, args, env } => {
                 metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "subprocess").increment(1);
                 let result = self.subprocess.execute_defined(cmd, args, env, &task).await;
-                self.finish_immediate(&task, result, started).await
+                self.finish_immediate(&task, result, started, concurrency_guard).await
             }
             ActivitySpec::Http {
                 method,
@@ -218,7 +375,7 @@ impl ActivityDispatcher {
             } => {
                 metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "http").increment(1);
                 let result = self.http.execute(method, url, headers, &task).await;
-                self.finish_immediate(&task, result, started).await
+                self.finish_immediate(&task, result, started, concurrency_guard).await
             }
             ActivitySpec::Queue { queue } => {
                 metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "queue").increment(1);
@@ -233,12 +390,14 @@ impl ActivityDispatcher {
     }
 
     /// Wraps a synchronous executor result, caching a success and recording
-    /// the outcome counters and latency histogram.
+    /// the outcome counters and latency histogram. The `_guard` is held until
+    /// this method returns, then dropped — releasing any concurrency slot.
     async fn finish_immediate(
         &self,
         task: &ActivityTask,
         result: Result<serde_json::Value, ActivityError>,
         started: std::time::Instant,
+        _guard: Option<ConcurrencyGuard>,
     ) -> Result<ActivityDispatchOutcome, EngineError> {
         metrics::histogram!("gearwork_activity_duration_seconds", "name" => task.name.clone())
             .record(started.elapsed().as_secs_f64());
@@ -253,6 +412,7 @@ impl ActivityDispatcher {
                 ActivityDispatchOutcome::ImmediateError(err)
             }
         })
+        // _guard drops here, releasing the concurrency slot.
     }
 
     /// Appends a task to a queue with a current-time FIFO key. Returns the
@@ -361,6 +521,8 @@ mod tests {
             lease_seconds: None,
             schedule_timeout_seconds: None,
             attempt: 0,
+            rate_key: None,
+            concurrency_key: None,
         }
     }
 
@@ -420,6 +582,9 @@ mod tests {
                     lease_seconds: None,
                     schedule_timeout_seconds: None,
                     retry_policy: None,
+                    rate_limit: None,
+                    concurrency_limit: None,
+                    auto_cache: None,
                 },
             )
             .expect("insert");
@@ -458,6 +623,9 @@ mod tests {
                     lease_seconds: None,
                     schedule_timeout_seconds: None,
                     retry_policy: None,
+                    rate_limit: None,
+                    concurrency_limit: None,
+                    auto_cache: None,
                 },
             )
             .expect("insert");
@@ -509,6 +677,137 @@ mod tests {
             other => panic!("expected Immediate, got {other:?}"),
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1, "executor must not re-run on a cache hit");
+    }
+
+    #[test]
+    fn derive_cache_key_is_stable_and_order_independent() {
+        // Same args, different key order → same key.
+        let k1 = derive_cache_key("fetch-user", &serde_json::json!({"b": 2, "a": 1}));
+        let k2 = derive_cache_key("fetch-user", &serde_json::json!({"a": 1, "b": 2}));
+        assert_eq!(k1, k2, "map key order must not affect the cache key");
+
+        // Different name → different key.
+        let k3 = derive_cache_key("other-activity", &serde_json::json!({"a": 1, "b": 2}));
+        assert_ne!(k1, k3, "different names must produce different keys");
+
+        // Different args → different key.
+        let k4 = derive_cache_key("fetch-user", &serde_json::json!({"a": 99, "b": 2}));
+        assert_ne!(k1, k4, "different args must produce different keys");
+
+        // Nested maps also sort keys.
+        let k5 = derive_cache_key("x", &serde_json::json!({"outer": {"z": 1, "a": 2}}));
+        let k6 = derive_cache_key("x", &serde_json::json!({"outer": {"a": 2, "z": 1}}));
+        assert_eq!(k5, k6, "nested map key order must not affect the cache key");
+
+        // Output is 16 hex chars.
+        assert_eq!(k1.len(), 16);
+        assert!(k1.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[tokio::test]
+    async fn auto_cache_key_is_derived_when_no_explicit_key() {
+        use crate::definition::{ActivityDefinition, ActivityRegistry, ActivitySpec, AutoCacheConfig};
+
+        let (_dir, store) = temp_store();
+        let mut registry = ActivityRegistry::new();
+        registry
+            .insert(
+                "greet",
+                ActivityDefinition {
+                    spec: ActivitySpec::Subprocess {
+                        cmd: "cat".into(),
+                        args: vec![],
+                        env: Default::default(),
+                    },
+                    timeout_seconds: None,
+                    ttl_seconds: None,
+                    lease_seconds: None,
+                    schedule_timeout_seconds: None,
+                    retry_policy: None,
+                    auto_cache: Some(AutoCacheConfig { ttl_seconds: 300 }),
+                    rate_limit: None,
+                    concurrency_limit: None,
+                },
+            )
+            .expect("insert");
+
+        let memo = crate::memo::MemoStore::from_config(&crate::memo::CacheConfig::default())
+            .expect("memo");
+        let d = ActivityDispatcher::new(store).with_registry(registry).with_memo(memo);
+
+        let args = serde_json::json!({"name": "ada"});
+        let expected_key = derive_cache_key("greet", &args);
+
+        let mut t = task(ActivityKind::Activity, "greet", args);
+        // No explicit cache key.
+        assert!(t.cache_key.is_none());
+
+        let out = d.dispatch(t.clone()).await.expect("dispatch");
+        match out {
+            ActivityDispatchOutcome::Immediate(_) => {}
+            other => panic!("expected Immediate, got {other:?}"),
+        }
+
+        // A second dispatch with same args hits the cache.
+        t.activity_id = Uuid::new_v4();
+        let out2 = d.dispatch(t).await.expect("dispatch 2");
+        match out2 {
+            ActivityDispatchOutcome::Immediate(v) => {
+                // The value came from cache — result is the args echo from `cat`.
+                assert_eq!(v, serde_json::json!({"name": "ada"}));
+            }
+            other => panic!("expected Immediate from cache, got {other:?}"),
+        }
+
+        // The key stored in the cache matches what derive_cache_key produces.
+        let cached = d.memo.as_ref().unwrap().get(&expected_key).await.expect("get");
+        assert!(cached.is_some(), "auto-derived key must be populated in the cache");
+    }
+
+    #[tokio::test]
+    async fn explicit_cache_key_overrides_auto_cache() {
+        use crate::definition::{ActivityDefinition, ActivityRegistry, ActivitySpec, AutoCacheConfig};
+
+        let (_dir, store) = temp_store();
+        let mut registry = ActivityRegistry::new();
+        registry
+            .insert(
+                "greet",
+                ActivityDefinition {
+                    spec: ActivitySpec::Subprocess {
+                        cmd: "cat".into(),
+                        args: vec![],
+                        env: Default::default(),
+                    },
+                    timeout_seconds: None,
+                    ttl_seconds: None,
+                    lease_seconds: None,
+                    schedule_timeout_seconds: None,
+                    retry_policy: None,
+                    auto_cache: Some(AutoCacheConfig { ttl_seconds: 300 }),
+                    rate_limit: None,
+                    concurrency_limit: None,
+                },
+            )
+            .expect("insert");
+
+        let memo = crate::memo::MemoStore::from_config(&crate::memo::CacheConfig::default())
+            .expect("memo");
+        let d = ActivityDispatcher::new(store).with_registry(registry).with_memo(memo);
+
+        // Supply an explicit key; auto_cache must not overwrite it.
+        let mut t = task(ActivityKind::Activity, "greet", serde_json::json!({"name": "ada"}));
+        t.cache_key = Some("my-explicit-key".into());
+
+        let _ = d.dispatch(t).await.expect("dispatch");
+
+        // The explicit key has a cached value; the auto-derived key does not.
+        let explicit = d.memo.as_ref().unwrap().get("my-explicit-key").await.expect("get");
+        assert!(explicit.is_some(), "explicit key must be cached");
+
+        let auto_key = derive_cache_key("greet", &serde_json::json!({"name": "ada"}));
+        let auto = d.memo.as_ref().unwrap().get(&auto_key).await.expect("get");
+        assert!(auto.is_none(), "auto-cache key must not be populated when explicit key was supplied");
     }
 
     #[tokio::test]

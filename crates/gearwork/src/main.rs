@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use gearwork_engine::{
-    rebuild_wheel, ActivityDispatcher, ActivityRegistry, ConfigFactory, MemoStore,
+    rebuild_wheel, ActivityDispatcher, ActivityRegistry, ConfigFactory, MemoStore, RateLimiter,
     WorkflowRuntime,
 };
 use gearwork_storage::Store;
@@ -43,6 +43,11 @@ struct ServeArgs {
     /// Path to the TOML configuration file.
     #[arg(short, long, default_value = "gearwork.toml")]
     config: std::path::PathBuf,
+    /// Optional path to a supplemental `activities.toml` file. Activity
+    /// definitions in this file are merged with those in `--config`. If both
+    /// files define a name the server fails at startup.
+    #[arg(long)]
+    activities_file: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
@@ -62,9 +67,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// Minimal TOML structure for a standalone `activities.toml` file.
+#[derive(serde::Deserialize, Default)]
+struct ActivitiesToml {
+    #[serde(default)]
+    activities: std::collections::HashMap<String, gearwork_engine::ActivityDefinition>,
+}
+
 async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::load(&args.config)?;
     tracing::info!(data_dir = %config.data_dir.display(), "starting gearwork");
+
+    // Load and merge a supplemental activities file, if one was provided.
+    let extra_activities: std::collections::HashMap<String, gearwork_engine::ActivityDefinition> =
+        if let Some(path) = &args.activities_file {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let parsed: ActivitiesToml = toml::from_str(&text)
+                .map_err(|e| format!("invalid activities file {}: {e}", path.display()))?;
+            for (name, def) in &parsed.activities {
+                def.validate(name)
+                    .map_err(|e| format!("invalid activity `{name}` in {}: {e}", path.display()))?;
+            }
+            // Reject any name that also appears in the main config.
+            for name in parsed.activities.keys() {
+                if config.activities.contains_key(name) {
+                    return Err(format!(
+                        "activity `{name}` is defined in both {} and {}; remove one",
+                        path.display(),
+                        args.config.display(),
+                    )
+                    .into());
+                }
+            }
+            tracing::info!(
+                count = parsed.activities.len(),
+                file = %path.display(),
+                "loaded supplemental activity definitions"
+            );
+            parsed.activities
+        } else {
+            std::collections::HashMap::new()
+        };
 
     let metrics_handle = match metrics_exporter_prometheus::PrometheusBuilder::new()
         .install_recorder()
@@ -76,18 +120,32 @@ async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let log_dir = config.data_dir.join("logs");
+    std::fs::create_dir_all(&log_dir)
+        .map_err(|e| format!("cannot create log dir {}: {e}", log_dir.display()))?;
+
     let store = Arc::new(Store::open(&config.data_dir)?);
 
     let mut registry = ActivityRegistry::new();
-    for (name, def) in &config.activities {
+    for (name, def) in config.activities.iter().chain(extra_activities.iter()) {
         registry.insert(name.clone(), def.clone())?;
     }
     tracing::info!(count = registry.len(), "loaded activity definitions");
 
     let memo = MemoStore::from_config(&config.cache)?;
+
+    let rate_limiter = RateLimiter::new();
+    for (key, policy) in &config.rate_limits {
+        rate_limiter.register(key.clone(), policy.clone());
+    }
+    if !config.rate_limits.is_empty() {
+        tracing::info!(count = config.rate_limits.len(), "loaded rate-limit buckets");
+    }
+
     let dispatcher = ActivityDispatcher::new(store.clone())
         .with_memo(memo.clone())
-        .with_registry(registry);
+        .with_registry(registry)
+        .with_rate_limiter(rate_limiter);
     let dispatcher = register_default_builtins(dispatcher);
     let dispatcher = Arc::new(dispatcher);
 
@@ -129,7 +187,7 @@ async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut app_state =
-        gearwork_api::AppState::new(store.clone(), engine_tx).with_runtime(runtime);
+        gearwork_api::AppState::new(store.clone(), engine_tx, log_dir).with_runtime(runtime);
     if let Some(handle) = metrics_handle {
         app_state = app_state.with_metrics(handle);
     }

@@ -335,6 +335,8 @@ mod tests {
             lease_seconds: None,
             schedule_timeout_seconds: Some(300),
             attempt: 0,
+            rate_key: None,
+            concurrency_key: None,
         };
         let payload = serde_json::to_vec(&task).expect("serialize");
         let enqueued_at_nanos = now.timestamp_nanos_opt().expect("nanos") as u128;

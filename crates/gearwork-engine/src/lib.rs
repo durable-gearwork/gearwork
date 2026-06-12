@@ -12,6 +12,7 @@ pub mod activity;
 pub mod context;
 pub mod cron;
 pub mod definition;
+pub mod rate_limit;
 pub mod dispatcher;
 pub mod engine;
 pub mod error;
@@ -34,7 +35,9 @@ pub use context::{extract_context, restore_context, PersistedContext};
 pub use definition::{
     ActivityDefinition, ActivityRegistry, ActivitySpec, DefinitionError, RESERVED_QUEUE_PREFIX,
 };
-pub use dispatcher::{ActivityDispatchOutcome, ActivityDispatcher, ERROR_QUEUE};
+pub use dispatcher::{derive_cache_key, ActivityDispatchOutcome, ActivityDispatcher, ERROR_QUEUE};
+pub use definition::{AutoCacheConfig, AUTO_CACHE_DEFAULT_TTL};
+pub use rate_limit::{ConcurrencyGuard, ConcurrencyLimiter, ConcurrencyPolicy, RateLimitPolicy, RateLimiter};
 pub use engine::{residualize, ResidualizeOutcome, RetryRequest};
 pub use error::EngineError;
 pub use events::EngineEvent;
