@@ -1,0 +1,49 @@
+; Company lead generation workflow.
+;
+; Given a domain name, fans out three parallel lookups — contacts, company info,
+; and Trustpilot reviews — then assembles a single report map. All three
+; activities are subprocess-backed (see activities.toml); each wrapper script
+; normalises outscraper output to JSON on stdout.
+;
+; Parallelism is implicit: none of the three run-activity calls depends on
+; another, so partial evaluation marks all three dynamic in the same cycle and
+; Gearwork dispatches them together.
+;
+; Run with:
+;   gearwork run --dir examples/company_leadgen \
+;                --workflow company-leadgen \
+;                --params '{"domain":"acme.com"}'
+
+(defworkflow company-leadgen [domain]
+  :deadline-seconds 120
+
+  (let [contacts (run-activity :name "outscraper-contacts"
+                               :args {:domain domain}
+                               :timeout-seconds 60
+                               :retry-policy {:max-attempts 3
+                                              :initial-interval 5
+                                              :backoff-coefficient 2.0
+                                              :non-retryable []})
+
+        company  (run-activity :name "outscraper-company-info"
+                               :args {:domain domain}
+                               :timeout-seconds 60
+                               :retry-policy {:max-attempts 3
+                                              :initial-interval 5
+                                              :backoff-coefficient 2.0
+                                              :non-retryable []})
+
+        reviews  (run-activity :name "outscraper-reviews"
+                               :args {:domain domain :limit 20}
+                               :timeout-seconds 60
+                               :retry-policy {:max-attempts 3
+                                              :initial-interval 5
+                                              :backoff-coefficient 2.0
+                                              :non-retryable []})]
+
+    {:domain        domain
+     :email_contacts (get contacts :email_contacts)
+     :leads          (get contacts :leads)
+     :traffic        (get company  :traffic)
+     :linkedin       (get company  :linkedin)
+     :reviews        (get reviews  :reviews)}))

@@ -1,0 +1,207 @@
+//! The workflow runtime: the loop that turns building blocks into a running
+//! engine.
+//!
+//! Phases 1–7 produced parts; the runtime is the motor. It owns the store, the
+//! activity dispatcher, the cache, and the timer wheel, and it drives the cycle:
+//! advance an execution, dispatch what it suspended on, feed results back, repeat
+//! until the workflow completes. New work arrives two ways — an
+//! [`EngineEvent`] on the channel (a worker result, a new workflow) and a timer
+//! firing — and both funnel into the same `advance` path.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use trongoscript::eval::EvalConfig;
+use uuid::Uuid;
+
+use gearwork_storage::{ExecutionId, ExecutionStatus, Store};
+
+use crate::dispatcher::ActivityDispatcher;
+use crate::error::EngineError;
+use crate::events::EngineEvent;
+use crate::timer::TimerWheel;
+
+mod advance;
+mod cron;
+mod timer;
+mod workflow;
+
+#[cfg(test)]
+mod tests;
+
+/// How often the runtime ticks the timer wheel.
+pub(crate) const TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// A factory for fresh evaluator configs (sandbox + host builtins), which are
+/// host configuration and not persisted with a workflow.
+pub type ConfigFactory = Arc<dyn Fn() -> EvalConfig + Send + Sync>;
+
+/// Maps a child execution id to the parent execution and the `run-workflow`
+/// form's activity id that is waiting for it. Entries are added when a child
+/// is started and removed when the child completes.
+pub(crate) type ChildMap = Arc<Mutex<HashMap<ExecutionId, (ExecutionId, Uuid)>>>;
+
+/// Owns every subsystem and drives the execution loop.
+#[derive(Clone)]
+pub struct WorkflowRuntime {
+    pub(crate) store: Arc<Store>,
+    pub(crate) dispatcher: Arc<ActivityDispatcher>,
+    pub(crate) timer_wheel: Arc<Mutex<TimerWheel>>,
+    pub(crate) config_factory: ConfigFactory,
+    pub(crate) engine_tx: Sender<EngineEvent>,
+    /// The highest retry attempt already scheduled per activity, so re-advancing
+    /// while a retry is pending does not schedule duplicate timers.
+    pub(crate) scheduled_retries: Arc<Mutex<HashMap<Uuid, u32>>>,
+    /// Maps child execution ids to their waiting parent + activity id.
+    pub(crate) child_map: ChildMap,
+}
+
+impl WorkflowRuntime {
+    /// Builds a runtime from its subsystems.
+    ///
+    /// `engine_tx` is the sender half of the same channel the loop drains; the
+    /// runtime uses it to re-enqueue an execution that has more synchronous work
+    /// to do without recursing.
+    pub fn new(
+        store: Arc<Store>,
+        dispatcher: Arc<ActivityDispatcher>,
+        timer_wheel: Arc<Mutex<TimerWheel>>,
+        config_factory: ConfigFactory,
+        engine_tx: Sender<EngineEvent>,
+    ) -> Self {
+        Self {
+            store,
+            dispatcher,
+            timer_wheel,
+            config_factory,
+            engine_tx,
+            scheduled_retries: Arc::new(Mutex::new(HashMap::new())),
+            child_map: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// The store handle, for callers that need to read state (e.g. the HTTP
+    /// status endpoint).
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// The number of timers currently scheduled on the wheel. Exposed for the
+    /// metrics endpoint.
+    pub async fn timer_count(&self) -> usize {
+        self.timer_wheel.lock().await.len()
+    }
+
+    /// Whether an execution has reached a state no event should advance.
+    pub(crate) fn execution_is_terminal(
+        &self,
+        execution_id: &ExecutionId,
+    ) -> Result<bool, EngineError> {
+        match self.store.get_execution(execution_id)? {
+            Some(state) => Ok(matches!(
+                state.status,
+                ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
+            )),
+            // No record at all: nothing to advance.
+            None => Ok(true),
+        }
+    }
+
+    /// The main loop: tick the wheel on an interval and react to engine events.
+    ///
+    /// Runs until `cancel` is triggered. Each fired timer and each engine event
+    /// re-advances the relevant execution.
+    pub async fn run(
+        self,
+        mut rx: Receiver<EngineEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), EngineError> {
+        let mut ticker = tokio::time::interval(TICK_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    tracing::info!("runtime loop shutting down");
+                    return Ok(());
+                }
+                _ = ticker.tick() => {
+                    self.process_timers().await?;
+                }
+                maybe_event = rx.recv() => {
+                    match maybe_event {
+                        Some(event) => self.handle_event(event).await?,
+                        None => {
+                            // All senders dropped — nothing more will arrive.
+                            tracing::info!("engine channel closed; loop exiting");
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handles one engine event by advancing the relevant execution.
+    async fn handle_event(&self, event: EngineEvent) -> Result<(), EngineError> {
+        let execution_id = match event {
+            EngineEvent::CancelWorkflow {
+                execution_id,
+                reason,
+            } => {
+                return self.cancel_execution(execution_id, reason).await;
+            }
+            EngineEvent::ActivityLeased {
+                execution_id,
+                activity_id,
+                expires_at,
+            } => {
+                // A lease grant arms its expiry timer; the execution itself
+                // has nothing new to reduce.
+                return self
+                    .arm_lease_timer(execution_id, activity_id, expires_at)
+                    .await;
+            }
+            EngineEvent::ChildWorkflowCompleted {
+                parent_execution_id,
+                child_execution_id,
+                activity_id,
+                result,
+            } => {
+                // Remove the child from the map so a second completion is a no-op.
+                {
+                    let mut map = self.child_map.lock().await;
+                    map.remove(&child_execution_id);
+                }
+                // Inject the child's result back into the parent as an ActivityCompleted.
+                self.store.append_event(
+                    &parent_execution_id,
+                    &gearwork_storage::WorkflowEvent::ChildWorkflowCompleted {
+                        child_execution_id,
+                        result: result.clone(),
+                    },
+                )?;
+                self.store.append_event(
+                    &parent_execution_id,
+                    &gearwork_storage::WorkflowEvent::ActivityCompleted {
+                        activity_id,
+                        result,
+                    },
+                )?;
+                return self.advance(parent_execution_id).await;
+            }
+            EngineEvent::WorkflowStarted { execution_id }
+            | EngineEvent::ActivityCompleted { execution_id, .. }
+            | EngineEvent::ActivityFailed { execution_id, .. }
+            | EngineEvent::TimerFired { execution_id } => execution_id,
+        };
+        // Skip executions that already finished.
+        if self.execution_is_terminal(&execution_id)? {
+            return Ok(());
+        }
+        self.advance(execution_id).await
+    }
+}

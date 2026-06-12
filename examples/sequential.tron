@@ -1,0 +1,14 @@
+; Sequential activities: each step depends on the previous one's result.
+;
+; The workflow fetches a user, then uses that user's id to fetch their orders.
+; Gearwork dispatches `fetch-user` first; only once its result is known does the
+; `fetch-orders` activity become dispatchable, because its argument references
+; the first result. Partial evaluation enforces this ordering for free — there
+; is no explicit "await" in the source.
+
+(let [user   (run-activity :name "fetch-user"
+                           :args {:email "ada@example.com"})
+      orders (run-activity :name "fetch-orders"
+                           :args {:user-id (get user :id)})]
+  {:user user
+   :order-count (count orders)})

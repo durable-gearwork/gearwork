@@ -1,0 +1,31 @@
+[package]
+name = "gearwork-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Partial evaluator and workflow executor for the Gearwork durable execution engine"
+
+[dependencies]
+gearwork-storage = { path = "../gearwork-storage" }
+trongoscript.workspace = true
+trongoscript-parser.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+metrics.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+opendal.workspace = true
+reqwest.workspace = true
+cron.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true
+toml.workspace = true

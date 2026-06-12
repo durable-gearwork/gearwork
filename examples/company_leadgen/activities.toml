@@ -1,0 +1,23 @@
+# Activity definitions for the company_leadgen workflow.
+#
+# Each entry is a subprocess activity. The engine pipes the workflow's :args
+# map as JSON to the wrapper script's stdin; the script writes a JSON result
+# to stdout and exits 0.
+#
+# The wrapper scripts live in bin/ alongside this file. Add the bin/ directory
+# to your PATH (or use absolute paths in cmd) before running the workflow.
+
+[activities.outscraper-contacts]
+type            = "subprocess"
+cmd             = "outscraper-contacts"
+timeout_seconds = 60
+
+[activities.outscraper-company-info]
+type            = "subprocess"
+cmd             = "outscraper-company-info"
+timeout_seconds = 60
+
+[activities.outscraper-reviews]
+type            = "subprocess"
+cmd             = "outscraper-reviews"
+timeout_seconds = 60

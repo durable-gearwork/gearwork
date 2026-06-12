@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Wraps `outscraper trustpilot` to fetch public reviews for a domain.
+#
+# Input (stdin): JSON object with a "domain" key and an optional "limit" integer.
+# Output (stdout): {"reviews": [...]}
+set -euo pipefail
+
+input=$(cat)
+domain=$(printf '%s' "$input" | python3 -c "import sys,json; print(json.load(sys.stdin)['domain'])")
+limit=$(printf '%s' "$input"  | python3 -c "import sys,json; print(json.load(sys.stdin).get('limit', 10))")
+
+reviews_file=$(mktemp)
+trap 'rm -f "$reviews_file"' EXIT
+
+outscraper trustpilot --json --limit "$limit" "$domain" >"$reviews_file" 2>/dev/null || printf '[]' >"$reviews_file"
+
+python3 - "$reviews_file" <<'PYEOF'
+import json, sys
+
+try:
+    with open(sys.argv[1]) as f:
+        raw = f.read().strip()
+    val = json.loads(raw) if raw else []
+except Exception:
+    val = []
+
+reviews = val if isinstance(val, list) else [val]
+print(json.dumps({"reviews": reviews}))
+PYEOF

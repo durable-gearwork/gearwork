@@ -1,0 +1,14 @@
+; Parallel fan-out: independent activities dispatched in the same cycle.
+;
+; None of these three activities depends on another, so partial evaluation marks
+; all three dynamic in a single residualization pass and Gearwork dispatches them
+; together. The workflow suspends until all three results are available, then the
+; final vector reduces. Parallelism here is implicit: it falls out of the
+; data-dependency structure, not an explicit "spawn".
+
+(let [weather (run-activity :name "fetch-weather"  :args {:city "Halifax"})
+      news    (run-activity :name "fetch-headlines" :args {:topic "tech"})
+      quote   (run-activity :name "fetch-quote"     :args {:symbol "ACME"})]
+  {:weather weather
+   :news news
+   :quote quote})

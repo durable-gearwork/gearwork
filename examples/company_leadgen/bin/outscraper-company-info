@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Wraps `outscraper similarweb` and `outscraper linkedin-companies`, combining
+# traffic data and the first LinkedIn match into one JSON object.
+#
+# Input (stdin): JSON object with a "domain" key.
+# Output (stdout): {"traffic": {...}|null, "linkedin": {...}|null}
+set -euo pipefail
+
+input=$(cat)
+domain=$(printf '%s' "$input" | python3 -c "import sys,json; print(json.load(sys.stdin)['domain'])")
+
+traffic_file=$(mktemp)
+linkedin_file=$(mktemp)
+trap 'rm -f "$traffic_file" "$linkedin_file"' EXIT
+
+outscraper similarweb          --json "$domain" >"$traffic_file"  2>/dev/null || printf 'null' >"$traffic_file"
+outscraper linkedin-companies  --json "$domain" >"$linkedin_file" 2>/dev/null || printf '[]'   >"$linkedin_file"
+
+python3 - "$traffic_file" "$linkedin_file" <<'PYEOF'
+import json, sys
+
+def load(path, fallback):
+    try:
+        with open(path) as f:
+            raw = f.read().strip()
+        return json.loads(raw) if raw else fallback
+    except Exception:
+        return fallback
+
+traffic  = load(sys.argv[1], None)
+linkedin = load(sys.argv[2], [])
+
+# similarweb may return a list; use the first element.
+if isinstance(traffic, list):
+    traffic = traffic[0] if traffic else None
+
+# linkedin-companies returns a list; use the first match.
+if isinstance(linkedin, list):
+    linkedin = linkedin[0] if linkedin else None
+
+print(json.dumps({"traffic": traffic, "linkedin": linkedin}))
+PYEOF

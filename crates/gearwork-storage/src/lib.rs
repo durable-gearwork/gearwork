@@ -1,0 +1,216 @@
+//! Event-sourced embedded storage for Gearwork.
+//!
+//! This crate is the durable foundation every other Gearwork crate builds on.
+//! It wraps a single [`fjall`] keyspace into a [`Store`] exposing four column
+//! families and the event-sourcing primitives — [`Store::append_event`] and
+//! [`Store::read_history`] — that the engine reads from and writes to.
+//!
+//! The design choice that shapes everything: a workflow's truth lives in its
+//! append-only event history. The mutable [`ExecutionState`] record (including
+//! the residual AST) is a cache of state derivable from that history, kept so we
+//! do not replay from sequence 0 on every tick.
+
+#![deny(clippy::unwrap_used)]
+
+pub mod ast_codec;
+pub mod error;
+pub mod event;
+pub mod id;
+pub mod lease;
+pub mod memo_index;
+pub mod queue;
+pub mod state;
+pub mod store;
+
+pub use error::StorageError;
+pub use event::{ActivityError, WorkflowEvent};
+pub use id::{ExecutionId, SequenceNumber};
+pub use lease::LeaseRecord;
+pub use queue::{DequeuedTask, QueuedTask, ScannedTask};
+pub use state::{ExecutionProgress, ExecutionState, ExecutionStatus};
+pub use store::{ExecutionPage, Store};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::WorkflowEvent;
+
+    fn temp_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        (dir, store)
+    }
+
+    fn started(name: &str) -> WorkflowEvent {
+        WorkflowEvent::WorkflowStarted {
+            workflow_id: name.to_string(),
+            source: "(+ 1 2)".to_string(),
+        }
+    }
+
+    fn completed(n: i64) -> WorkflowEvent {
+        WorkflowEvent::WorkflowCompleted {
+            result: serde_json::json!(n),
+        }
+    }
+
+    #[test]
+    fn append_and_read_history_orders_by_sequence() {
+        let (_dir, store) = temp_store();
+        let a = ExecutionId::new();
+        let b = ExecutionId::new();
+
+        // Five events on a, three on b — interleaved to prove isolation.
+        for i in 0..5 {
+            let seq = store.append_event(&a, &completed(i)).expect("append a");
+            assert_eq!(seq, i as u64);
+        }
+        for i in 0..3 {
+            let seq = store.append_event(&b, &completed(100 + i)).expect("append b");
+            assert_eq!(seq, i as u64);
+        }
+
+        let ha = store.read_history(&a).expect("read a");
+        let hb = store.read_history(&b).expect("read b");
+        assert_eq!(ha.len(), 5);
+        assert_eq!(hb.len(), 3);
+
+        // Sequence numbers are 0..n and strictly increasing.
+        for (i, (seq, _)) in ha.iter().enumerate() {
+            assert_eq!(*seq, i as u64);
+        }
+        // The first event of b carries the value we wrote, not a's.
+        match &hb[0].1 {
+            WorkflowEvent::WorkflowCompleted { result } => {
+                assert_eq!(result, &serde_json::json!(100));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sequence_continues_after_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = ExecutionId::new();
+        {
+            let store = Store::open(dir.path()).expect("open 1");
+            store.append_event(&id, &started("w")).expect("append");
+            store.append_event(&id, &completed(1)).expect("append");
+            store.flush().expect("flush");
+        }
+        // Reopen: a fresh Store has an empty hint, so it must read the tail.
+        let store = Store::open(dir.path()).expect("open 2");
+        let seq = store.append_event(&id, &completed(2)).expect("append");
+        assert_eq!(seq, 2, "sequence must continue after reopen");
+        assert_eq!(store.read_history(&id).expect("read").len(), 3);
+    }
+
+    #[test]
+    fn execution_state_round_trips() {
+        let (_dir, store) = temp_store();
+        let id = ExecutionId::new();
+        let now = chrono::Utc::now();
+        let mut state = ExecutionState::new(id, "order-workflow", now);
+
+        store.put_execution(&state).expect("put");
+        let loaded = store.require_execution(&id).expect("get");
+        assert_eq!(loaded.execution_id, id);
+        assert_eq!(loaded.workflow_id, "order-workflow");
+        assert_eq!(loaded.status, ExecutionStatus::Running);
+        assert!(loaded.residual_ast.is_none());
+
+        // Update and read back.
+        state.status = ExecutionStatus::Completed;
+        state.residual_ast = Some(vec![1, 2, 3]);
+        store.put_execution(&state).expect("put 2");
+        let loaded = store.require_execution(&id).expect("get 2");
+        assert_eq!(loaded.status, ExecutionStatus::Completed);
+        assert_eq!(loaded.residual_ast.as_deref(), Some(&[1u8, 2, 3][..]));
+    }
+
+    #[test]
+    fn missing_execution_is_an_error() {
+        let (_dir, store) = temp_store();
+        let id = ExecutionId::new();
+        assert!(store.get_execution(&id).expect("get").is_none());
+        assert!(matches!(
+            store.require_execution(&id),
+            Err(StorageError::ExecutionNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn list_executions_returns_all() {
+        let (_dir, store) = temp_store();
+        let now = chrono::Utc::now();
+        for i in 0..4 {
+            let id = ExecutionId::new();
+            store
+                .put_execution(&ExecutionState::new(id, format!("w{i}"), now))
+                .expect("put");
+        }
+        assert_eq!(store.list_executions().expect("list").len(), 4);
+    }
+
+    #[test]
+    fn list_executions_page_paginates_with_a_cursor() {
+        let (_dir, store) = temp_store();
+        let now = chrono::Utc::now();
+        for _ in 0..7 {
+            store
+                .put_execution(&ExecutionState::new(ExecutionId::new(), "w", now))
+                .expect("put");
+        }
+
+        // Walk the whole table in pages of 3, collecting unique ids.
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor: Option<ExecutionId> = None;
+        loop {
+            let page = store
+                .list_executions_page(cursor.as_ref(), 3, None, None, None)
+                .expect("page");
+            for exec in &page.executions {
+                assert!(seen.insert(exec.execution_id), "no id repeats across pages");
+            }
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 7);
+    }
+
+    #[test]
+    fn list_executions_page_filters_by_status_and_workflow() {
+        let (_dir, store) = temp_store();
+        let now = chrono::Utc::now();
+        let mut failed = ExecutionState::new(ExecutionId::new(), "alpha", now);
+        failed.status = ExecutionStatus::Failed;
+        store.put_execution(&failed).expect("put");
+        store
+            .put_execution(&ExecutionState::new(ExecutionId::new(), "alpha", now))
+            .expect("put");
+        store
+            .put_execution(&ExecutionState::new(ExecutionId::new(), "beta", now))
+            .expect("put");
+
+        let page = store
+            .list_executions_page(None, 50, Some(ExecutionStatus::Failed), None, None)
+            .expect("page");
+        assert_eq!(page.executions.len(), 1);
+        assert_eq!(page.executions[0].execution_id, failed.execution_id);
+
+        let page = store
+            .list_executions_page(None, 50, None, Some("alpha"), None)
+            .expect("page");
+        assert_eq!(page.executions.len(), 2);
+
+        let page = store
+            .list_executions_page(None, 50, Some(ExecutionStatus::Failed), Some("beta"), None)
+            .expect("page");
+        assert!(page.executions.is_empty());
+        assert!(page.next_cursor.is_none());
+    }
+}
+
+// Copyright (c) 2026 Durable Programming, LLC. All rights reserved.

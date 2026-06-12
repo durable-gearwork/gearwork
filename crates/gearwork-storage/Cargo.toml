@@ -1,0 +1,22 @@
+[package]
+name = "gearwork-storage"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embedded event-sourced storage layer for the Gearwork durable execution engine"
+
+[dependencies]
+trongoscript-parser.workspace = true
+fjall.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+metrics.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

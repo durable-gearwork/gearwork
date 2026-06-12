@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gearwork",
+    "crates/gearwork-storage",
+    "crates/gearwork-engine",
+    "crates/gearwork-api",
+]
+# Trongoscript carries its own workspace; keep it out of ours so its members
+# inherit from their own `[workspace.dependencies]`, not Gearwork's.
+exclude = ["external/trongoscript"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Durable Programming <hello@durableprogramming.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/durable-oss/gearwork"
+description = "A single-server durable execution engine driven by the Trongoscript workflow language"
+
+[workspace.dependencies]
+# Trongoscript — the workflow language. Pulled in by path; we own it.
+trongoscript = { path = "external/trongoscript/crates/trongoscript" }
+trongoscript-parser = { path = "external/trongoscript/crates/trongoscript-parser" }
+trongoscript-stdlib = { path = "external/trongoscript/crates/trongoscript-stdlib" }
+
+# Embedded LSM-tree storage. Fjall 3.x is still in flux as of mid-2026, so we
+# pin to the 2.x line.
+fjall = "2"
+
+# Async runtime and helpers.
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+async-trait = "0.1"
+
+# HTTP server for the worker polling API.
+axum = "0.7"
+tower = "0.4"
+tower-http = { version = "0.5", features = ["trace"] }
+
+# Unified cache storage abstraction.
+opendal = { version = "0.49", features = ["services-fs", "services-s3", "services-memory"] }
+
+# Serialization throughout.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Identifiers, timestamps, error types.
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "1.0"
+
+# Cron expression parsing and next-fire computation.
+cron = "0.16"
+
+# CLI and config.
+clap = { version = "4.5", features = ["derive"] }
+toml = "0.8"
+
+# Observability.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.17", default-features = false }
+
+# Testing.
+tempfile = "3"
+proptest = "1.4"
+reqwest = { version = "0.12", features = ["json"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

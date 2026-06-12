@@ -1,0 +1,34 @@
+[package]
+name = "gearwork"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A single-server durable execution engine driven by the Trongoscript workflow language"
+
+[[bin]]
+name = "gearwork"
+path = "src/main.rs"
+
+[dependencies]
+gearwork-storage = { path = "../gearwork-storage" }
+gearwork-engine = { path = "../gearwork-engine" }
+gearwork-api = { path = "../gearwork-api" }
+trongoscript.workspace = true
+trongoscript-parser.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+toml.workspace = true
+tracing.workspace = true
+metrics-exporter-prometheus.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+reqwest.workspace = true

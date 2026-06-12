@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Wraps `outscraper email-contacts` and `outscraper leads-contacts`, combining
+# both results into one JSON object.
+#
+# Input (stdin): JSON object with a "domain" key, e.g. {"domain":"example.com"}
+# Output (stdout): {"email_contacts": [...], "leads": [...]}
+set -euo pipefail
+
+input=$(cat)
+domain=$(printf '%s' "$input" | python3 -c "import sys,json; print(json.load(sys.stdin)['domain'])")
+
+emails_file=$(mktemp)
+leads_file=$(mktemp)
+trap 'rm -f "$emails_file" "$leads_file"' EXIT
+
+outscraper email-contacts --json "$domain" >"$emails_file" 2>/dev/null || printf '[]' >"$emails_file"
+outscraper leads-contacts  --json "$domain" >"$leads_file"  2>/dev/null || printf '[]' >"$leads_file"
+
+python3 - "$emails_file" "$leads_file" <<'PYEOF'
+import json, sys
+
+def load(path, fallback):
+    try:
+        with open(path) as f:
+            raw = f.read().strip()
+        val = json.loads(raw) if raw else fallback
+    except Exception:
+        val = fallback
+    return val if isinstance(val, list) else [val]
+
+emails = load(sys.argv[1], [])
+leads  = load(sys.argv[2], [])
+print(json.dumps({"email_contacts": emails, "leads": leads}))
+PYEOF
