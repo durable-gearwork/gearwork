@@ -76,7 +76,10 @@ impl ActivityExecutor for BuiltinExecutor {
 
     async fn execute(&self, task: &ActivityTask) -> Result<serde_json::Value, ActivityError> {
         match self.builtins.get(&task.name) {
-            Some(f) => f(task.args.clone()),
+            Some(f) => {
+                let inner = task.args.get("args").cloned().unwrap_or_else(|| task.args.clone());
+                f(inner)
+            }
             None => Err(ActivityError::new(
                 "unknown-builtin",
                 format!("no builtin registered for `{}`", task.name),
@@ -121,7 +124,7 @@ mod tests {
             Ok(serde_json::json!(n * 2))
         });
         let out = exec
-            .execute(&task("double", serde_json::json!({"n": 21})))
+            .execute(&task("double", serde_json::json!({"args": {"n": 21}})))
             .await
             .expect("execute");
         assert_eq!(out, serde_json::json!(42));

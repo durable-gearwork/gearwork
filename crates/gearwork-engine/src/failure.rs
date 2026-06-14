@@ -100,9 +100,16 @@ mod tests {
             maximum_attempts: 2,
             ..Default::default()
         };
-        // attempt 2 just failed → next would be 3, past the max of 2.
-        let d = decide(&err("timeout"), &policy, 2);
+        // `maximum_attempts` is total tries. With 2: the original (attempt 0)
+        // plus retry 1 make two tries. When attempt 1 fails, the next try would
+        // be the third — past the max — so the activity fails permanently.
+        let d = decide(&err("timeout"), &policy, 1);
         assert!(matches!(d, FailureDecision::Permanent { .. }));
+        // And retry 1 itself is still scheduled after the original fails.
+        assert!(matches!(
+            decide(&err("timeout"), &policy, 0),
+            FailureDecision::Retry { attempt: 1, .. }
+        ));
     }
 }
 

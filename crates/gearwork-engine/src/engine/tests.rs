@@ -176,6 +176,8 @@ fn registry_with_policy(name: &str, policy: RetryPolicy) -> ActivityRegistry {
                 rate_limit: None,
                 concurrency_limit: None,
                 auto_cache: None,
+                log_stdout: false,
+                log_stderr: true,
             },
         )
         .expect("insert");
@@ -278,7 +280,9 @@ async fn exhausted_retries_fail_permanently_with_error_literal() {
     let (_dir, store) = temp_store();
     let src = r#"(get (run-activity :name "Flaky" :retry-policy {:max-attempts 2}) :error-type)"#;
     let (id, aid) = suspend_one(&store, src).await;
-    // Fail three times: attempts 0, 1, 2 — the next retry (3) exceeds max 2.
+    // max-attempts 2 = two total tries. Recording three failures is past the
+    // exhaustion point (the retry after attempt 1 is already refused), so the
+    // activity is permanently failed and its error literal is injected.
     for _ in 0..3 {
         store
             .append_event(

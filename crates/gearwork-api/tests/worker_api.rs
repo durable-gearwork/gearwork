@@ -331,6 +331,7 @@ async fn listing_filters_and_paginates_executions() {
     // Two failed runs of "etl" (one with a recorded error), one running "web".
     let mut failed = gearwork_storage::ExecutionState::new(ExecutionId::new(), "etl", now);
     failed.status = gearwork_storage::ExecutionStatus::Failed;
+    failed.error = Some("deadline-exceeded: too slow".into());
     store.put_execution(&failed).expect("put");
     store
         .append_event(

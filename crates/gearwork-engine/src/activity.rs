@@ -167,8 +167,27 @@ pub fn parse_activity_form(
         },
     };
 
+    // All user-facing task kinds (Activity, Subprocess, RunWorkflow) store args
+    // as {"args": {...}} so every consumer has a uniform shape to read from.
+    // The internal-only kinds (Sleep, SaveResult, etc.) keep their own encodings
+    // because they are handled inline before dispatch and never leave the engine.
     let args = match kwargs.get("args") {
-        Some(e) => expr_to_value(e)?,
+        Some(e) => {
+            let raw = expr_to_value(e)?;
+            match kind {
+                ActivityKind::Activity | ActivityKind::Subprocess => {
+                    serde_json::json!({"args": raw})
+                }
+                ActivityKind::RunWorkflow => {
+                    let deadline = match kwargs.get("deadline-seconds") {
+                        Some(Expr::Number(n)) if *n > 0.0 => serde_json::json!(n),
+                        _ => serde_json::Value::Null,
+                    };
+                    serde_json::json!({"args": raw, "deadline_seconds": deadline})
+                }
+                _ => raw,
+            }
+        }
         None => {
             match kind {
                 ActivityKind::Sleep => {
@@ -244,18 +263,16 @@ pub fn parse_activity_form(
                     serde_json::json!({"done": done, "total": total, "label": label})
                 }
                 ActivityKind::RunWorkflow => {
-                    // `:name` is already parsed above. `:args` is optional.
-                    let wf_args = match kwargs.get("args") {
-                        Some(e) => expr_to_value(e)?,
-                        None => serde_json::json!({}),
-                    };
+                    // `:args` is optional; omitting it means an empty map.
                     let deadline = match kwargs.get("deadline-seconds") {
                         Some(Expr::Number(n)) if *n > 0.0 => serde_json::json!(n),
                         _ => serde_json::Value::Null,
                     };
-                    serde_json::json!({"args": wf_args, "deadline_seconds": deadline})
+                    serde_json::json!({"args": {}, "deadline_seconds": deadline})
                 }
-                _ => serde_json::json!({}),
+                ActivityKind::Activity | ActivityKind::Subprocess => {
+                    serde_json::json!({"args": {}})
+                }
             }
         }
     };
@@ -412,6 +429,54 @@ pub fn expr_to_value(e: &Expr) -> Result<serde_json::Value, EngineError> {
         Expr::Symbol(s) => Err(EngineError::MalformedActivity(format!(
             "activity argument contains unresolved symbol `{s}`"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trongoscript_parser::parse_expr;
+
+    fn parse_form(src: &str) -> ActivityTask {
+        let expr = parse_expr(src).expect("parse");
+        let items = match &expr {
+            Expr::List(items) => items.as_slice(),
+            _ => panic!("expected list"),
+        };
+        let eid = ExecutionId::new();
+        parse_activity_form(items, eid)
+            .expect("no parse error")
+            .expect("recognized form")
+    }
+
+    /// When `run-workflow` is given an explicit `:args` map, the task's args
+    /// must still be wrapped as `{"args": {...}, "deadline_seconds": ...}` so
+    /// that `advance.rs` can extract them with `.get("args")`. Without the fix,
+    /// the raw map is stored flat and both workflow params resolve to null.
+    #[test]
+    fn run_workflow_with_explicit_args_wraps_correctly() {
+        let src = r#"(run-workflow :activity-id "00000000-0000-0000-0000-000000000001"
+                                   :name "child-workflow"
+                                   :args {:user-id "u1" :mode "fast"})"#;
+        let task = parse_form(src);
+        assert_eq!(task.kind, ActivityKind::RunWorkflow);
+        // args must have the wrapping envelope
+        assert_eq!(
+            task.args["args"],
+            serde_json::json!({"user-id": "u1", "mode": "fast"}),
+            "inner args must be under the 'args' key"
+        );
+        assert!(task.args.get("deadline_seconds").is_some(), "deadline_seconds key must be present");
+    }
+
+    /// Companion: `run-workflow` with no `:args` must still wrap correctly.
+    #[test]
+    fn run_workflow_without_args_wraps_correctly() {
+        let src = r#"(run-workflow :activity-id "00000000-0000-0000-0000-000000000002"
+                                   :name "spider")"#;
+        let task = parse_form(src);
+        assert_eq!(task.kind, ActivityKind::RunWorkflow);
+        assert_eq!(task.args["args"], serde_json::json!({}));
     }
 }
 

@@ -49,7 +49,7 @@ pub use memo::{build_operator, CacheBackend, CacheConfig, MemoError, MemoStore};
 pub use partial_eval::{partial_eval, PartialEvalResult};
 pub use retry::{error_literal, is_retryable, next_interval, RetryPolicy};
 pub use runtime::{ConfigFactory, WorkflowRuntime};
-pub use subprocess::SubprocessExecutor;
+pub use subprocess::{ActivityLogger, SubprocessExecutor};
 pub use timer::{TimerCallback, TimerEntry, TimerError, TimerWheel};
 pub use timer_store::{
     rebuild_wheel, record_timer_fired, record_timer_started, sleep_deadline, RebuiltWheel,

@@ -13,8 +13,8 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use gearwork_engine::{
-    rebuild_wheel, ActivityDispatcher, ActivityRegistry, ConfigFactory, MemoStore, RateLimiter,
-    WorkflowRuntime,
+    rebuild_wheel, ActivityDispatcher, ActivityLogger, ActivityRegistry, ConfigFactory, MemoStore,
+    RateLimiter, WorkflowRuntime,
 };
 use gearwork_storage::Store;
 use trongoscript::eval::EvalConfig;
@@ -142,10 +142,17 @@ async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(count = config.rate_limits.len(), "loaded rate-limit buckets");
     }
 
+    let api_base_url = format!(
+        "http://{}",
+        config.bind_addr
+    );
+    let activity_logger = ActivityLogger::new(reqwest::Client::new(), api_base_url);
+
     let dispatcher = ActivityDispatcher::new(store.clone())
         .with_memo(memo.clone())
         .with_registry(registry)
-        .with_rate_limiter(rate_limiter);
+        .with_rate_limiter(rate_limiter)
+        .with_activity_logger(activity_logger);
     let dispatcher = register_default_builtins(dispatcher);
     let dispatcher = Arc::new(dispatcher);
 

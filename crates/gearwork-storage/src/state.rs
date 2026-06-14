@@ -74,6 +74,9 @@ pub struct ExecutionState {
     pub created_at: DateTime<Utc>,
     /// When the execution was last written.
     pub updated_at: DateTime<Utc>,
+    /// Terminal error message, set when status transitions to `Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl ExecutionState {
@@ -89,6 +92,7 @@ impl ExecutionState {
             progress: None,
             created_at: now,
             updated_at: now,
+            error: None,
         }
     }
 

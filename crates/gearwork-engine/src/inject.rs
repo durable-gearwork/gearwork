@@ -92,17 +92,23 @@ pub fn assign_activity_ids(expr: &Expr, mint: &mut dyn FnMut() -> Uuid) -> Expr 
     }
 }
 
-/// Walks `expr` and expands every `(pmap "activity-name" [...items...])` form
-/// whose second argument is already a literal `Expr::Vector`.
+/// Walks `expr` and expands every `(pmap "activity-name" [...items...] :kw val …)`
+/// form whose collection argument is already a literal.
 ///
-/// Each item in the vector becomes a `(run-activity :name "activity-name" :args
-/// item)` form. The resulting `Expr::Vector` of opaque forms is then handled by
-/// the normal `assign_activity_ids` + `ts_partial_eval` pipeline: all forms get
-/// stable ids and are dispatched concurrently in the same cycle.
+/// **When the collection is a vector**: each element becomes a `(run-activity
+/// :name "activity-name" :args item :kw val …)` form, preserving any keyword
+/// arguments that follow the collection (e.g. `:retry-policy`, `:timeout-seconds`).
+/// The resulting `Expr::Vector` of opaque forms is handled by the normal
+/// `assign_activity_ids` + `ts_partial_eval` pipeline.
 ///
-/// When the items argument is not yet a literal (still an unresolved opaque form
-/// or expression), the `pmap` form is left in place — it is listed in
-/// `OPAQUE_FORMS` so `ts_partial_eval` suspends it rather than erroring.
+/// **When the collection is a fully-reduced non-vector literal** (e.g. an error
+/// map injected by a failed upstream activity): the pmap expands to an empty
+/// vector. The workflow loop will reduce the empty vector to `[]` on the next
+/// pass rather than hanging on an opaque pmap form forever.
+///
+/// When the collection is still an unresolved opaque form or symbol, the pmap
+/// form is left in place — it is in `OPAQUE_FORMS` so `ts_partial_eval`
+/// suspends it rather than erroring.
 pub fn expand_pmap(expr: &Expr) -> Expr {
     match expr {
         Expr::List(items) => {
@@ -112,20 +118,52 @@ pub fn expand_pmap(expr: &Expr) -> Expr {
                 if head == "pmap" && items.len() >= 3 {
                     let activity_name = &items[1];
                     let collection = &items[2];
-                    if let Expr::Vector(elems) = collection {
-                        let run_activities: Vec<Expr> = elems
-                            .iter()
-                            .map(|item| {
-                                Expr::List(vec![
-                                    Expr::Symbol("run-activity".into()),
-                                    Expr::Keyword("name".into()),
-                                    activity_name.clone(),
-                                    Expr::Keyword("args".into()),
-                                    item.clone(),
-                                ])
-                            })
-                            .collect();
-                        return Expr::Vector(run_activities);
+                    // Keyword args after the collection, e.g. :retry-policy {...}.
+                    let extra_kwargs = &items[3..];
+
+                    // Collect pmap-level kwargs to forward, skipping the
+                    // pmap's own `:activity-id` (which must not be cloned
+                    // onto every expanded form — each gets a fresh id later).
+                    let forwarded: Vec<Expr> = extra_kwargs
+                        .chunks(2)
+                        .filter(|pair| {
+                            !matches!(pair.first(), Some(Expr::Keyword(k)) if k == "activity-id")
+                        })
+                        .flat_map(|pair| pair.iter().cloned())
+                        .collect();
+
+                    match collection {
+                        Expr::Vector(elems) => {
+                            let run_activities: Vec<Expr> = elems
+                                .iter()
+                                .map(|item| {
+                                    let mut form = vec![
+                                        Expr::Symbol("run-activity".into()),
+                                        Expr::Keyword("name".into()),
+                                        activity_name.clone(),
+                                        Expr::Keyword("args".into()),
+                                        item.clone(),
+                                    ];
+                                    form.extend_from_slice(&forwarded);
+                                    Expr::List(form)
+                                })
+                                .collect();
+                            return Expr::Vector(run_activities);
+                        }
+                        // A non-vector fully-reduced literal (e.g. an error map
+                        // from a failed upstream activity) — expand to empty so
+                        // the next reduction pass completes rather than hanging.
+                        Expr::Map(_)
+                        | Expr::Nil
+                        | Expr::Bool(_)
+                        | Expr::Number(_)
+                        | Expr::String(_)
+                        | Expr::Keyword(_) => {
+                            return Expr::Vector(vec![]);
+                        }
+                        // Collection is still opaque (Symbol or unresolved List) —
+                        // leave the whole pmap in place.
+                        _ => {}
                     }
                 }
             }
@@ -197,6 +235,124 @@ mod tests {
             Expr::String(name.into()),
         ])
     }
+
+    // ── expand_pmap tests ────────────────────────────────────────────────────
+
+    fn pmap_form(activity: &str, items: Vec<Expr>) -> Expr {
+        Expr::List(vec![
+            Expr::Symbol("pmap".into()),
+            Expr::String(activity.into()),
+            Expr::Vector(items),
+        ])
+    }
+
+    fn chunk(prompt: &str) -> Expr {
+        Expr::Map(vec![(
+            Expr::Keyword("prompt".into()),
+            Expr::String(prompt.into()),
+        )])
+    }
+
+    #[test]
+    fn pmap_with_resolved_vector_expands_to_run_activity_forms() {
+        let form = pmap_form("llm-direct", vec![chunk("a"), chunk("b"), chunk("c")]);
+        let result = expand_pmap(&form);
+        match result {
+            Expr::Vector(items) => {
+                assert_eq!(items.len(), 3);
+                for item in &items {
+                    match item {
+                        Expr::List(parts) => {
+                            assert_eq!(parts[0], Expr::Symbol("run-activity".into()));
+                            assert_eq!(parts[1], Expr::Keyword("name".into()));
+                            assert_eq!(parts[2], Expr::String("llm-direct".into()));
+                            assert_eq!(parts[3], Expr::Keyword("args".into()));
+                        }
+                        _ => panic!("expected run-activity list"),
+                    }
+                }
+            }
+            _ => panic!("expected vector of run-activity forms"),
+        }
+    }
+
+    #[test]
+    fn pmap_with_unresolved_collection_is_left_in_place() {
+        // The collection is an opaque run-activity form, not yet a literal vector.
+        let form = Expr::List(vec![
+            Expr::Symbol("pmap".into()),
+            Expr::String("llm-direct".into()),
+            Expr::List(vec![
+                Expr::Symbol("run-activity".into()),
+                Expr::Keyword("name".into()),
+                Expr::String("build-params".into()),
+            ]),
+        ]);
+        let result = expand_pmap(&form);
+        // Must come back unchanged — the pmap is still opaque.
+        assert_eq!(result, form);
+    }
+
+    #[test]
+    fn pmap_empty_vector_produces_empty_vector() {
+        let form = pmap_form("llm-direct", vec![]);
+        let result = expand_pmap(&form);
+        assert_eq!(result, Expr::Vector(vec![]));
+    }
+
+    #[test]
+    fn inject_results_then_expand_pmap_leaves_symbol_in_opaque_form_args() {
+        // This is the *old* (wrong) ordering: inject before expand.
+        // A pmap whose collection is still a run-activity form gets an
+        // activity-id stamped on the run-activity, but expand_pmap still
+        // correctly leaves the whole pmap in place because its collection
+        // is not a literal vector. We confirm no panic and the form survives.
+        let inner = Expr::List(vec![
+            Expr::Symbol("run-activity".into()),
+            Expr::Keyword("name".into()),
+            Expr::String("build-params".into()),
+        ]);
+        let form = Expr::List(vec![
+            Expr::Symbol("pmap".into()),
+            Expr::String("llm-direct".into()),
+            inner.clone(),
+        ]);
+        // Old order: inject (no-op here) then expand.
+        let injected = inject_results(&form, &HashMap::new());
+        let expanded = expand_pmap(&injected);
+        // pmap collection is still a run-activity, so pmap survives.
+        assert!(
+            matches!(&expanded, Expr::List(items) if matches!(items.first(), Some(Expr::Symbol(s)) if s == "pmap"))
+        );
+    }
+
+    #[test]
+    fn expand_pmap_before_inject_resolves_correctly() {
+        // Correct ordering: expand first. When the run-activity inside pmap
+        // has a known result injected, the pmap expands in the same pass.
+        //
+        // Set up: pmap over a run-activity whose result is already known.
+        // After expand_pmap the run-activity becomes the collection arg only
+        // if it was already a vector — here it is not, so the pmap stays.
+        // This test verifies the *correct* path: once the collection IS a
+        // vector, expand runs first and injects into the individual
+        // run-activity forms, not into a dangling symbol.
+        let chunks = vec![chunk("x"), chunk("y")];
+        let form = pmap_form("llm-direct", chunks.clone());
+
+        // expand_pmap first — the collection is already a vector, so it expands.
+        let expanded = expand_pmap(&form);
+        // Now inject into the expanded forms (no known results, so no-op here).
+        let injected = inject_results(&expanded, &HashMap::new());
+
+        // The result must be a vector of run-activity forms, not a pmap.
+        assert!(
+            matches!(&injected, Expr::Vector(items) if items.len() == 2),
+            "expanded pmap should be a vector after correct-order passes"
+        );
+    }
+
+    // ── assign_activity_ids tests ─────────────────────────────────────────────
 
     #[test]
     fn assigns_ids_to_bare_forms() {

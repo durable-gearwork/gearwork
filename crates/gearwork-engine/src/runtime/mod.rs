@@ -32,6 +32,12 @@ mod workflow;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod pmap_tests;
+
+#[cfg(test)]
+mod pmap_subprocess_tests;
+
 /// How often the runtime ticks the timer wheel.
 pub(crate) const TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 

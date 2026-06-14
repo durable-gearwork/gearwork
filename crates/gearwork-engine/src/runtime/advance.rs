@@ -265,6 +265,13 @@ impl WorkflowRuntime {
                 Ok(true)
             }
             ActivityDispatchOutcome::ImmediateError(error) => {
+                tracing::warn!(
+                    %execution_id,
+                    %activity_id,
+                    error_type = %error.error_type,
+                    message = %error.message,
+                    "activity failed"
+                );
                 self.store.append_event(
                     &execution_id,
                     &WorkflowEvent::ActivityFailed { activity_id, error },

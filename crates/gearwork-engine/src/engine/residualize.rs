@@ -66,7 +66,9 @@ pub async fn residualize(
         Err(e) => {
             // A reduction error is a terminal workflow failure.
             let msg = e.to_string();
+            tracing::warn!(%execution_id, error = %msg, "workflow failed during reduction");
             state.status = ExecutionStatus::Failed;
+            state.error = Some(msg.clone());
             store.put_execution(&state)?;
             store.append_event(
                 execution_id,

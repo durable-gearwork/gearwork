@@ -187,6 +187,51 @@ mod tests {
     }
 
     #[test]
+    fn retry_policy_alias_keys_take_effect() {
+        // Regression for the field incident: a hand-written gearwork.toml using
+        // the short `max_attempts`/`initial_interval` spellings must actually
+        // bound retries, not silently fall through to the unlimited default.
+        let text = r#"
+            data_dir = "/var/lib/gearwork"
+
+            [activities.llm-direct]
+            type = "subprocess"
+            cmd  = "llm_direct.sh"
+
+            [activities.llm-direct.retry_policy]
+            max_attempts        = 3
+            initial_interval    = 15
+            backoff_coefficient = 2.0
+        "#;
+        let cfg: Config = toml::from_str(text).expect("alias keys must parse");
+        let policy = cfg.activities["llm-direct"]
+            .retry_policy
+            .as_ref()
+            .expect("a retry policy");
+        assert_eq!(policy.maximum_attempts, 3, "must be capped, not unlimited");
+        assert_eq!(policy.initial_interval_seconds, 15.0);
+    }
+
+    #[test]
+    fn retry_policy_rejects_typo_keys() {
+        // A genuine typo must fail loudly at load instead of being dropped.
+        let text = r#"
+            data_dir = "/var/lib/gearwork"
+
+            [activities.oops]
+            type = "subprocess"
+            cmd  = "x.sh"
+
+            [activities.oops.retry_policy]
+            maxx_attempts = 3
+        "#;
+        assert!(
+            toml::from_str::<Config>(text).is_err(),
+            "an unknown retry-policy key must be rejected"
+        );
+    }
+
+    #[test]
     fn validates_s3_bucket_names() {
         assert!(validate_s3_bucket("my-bucket").is_ok());
         assert!(validate_s3_bucket("ab").is_err()); // too short

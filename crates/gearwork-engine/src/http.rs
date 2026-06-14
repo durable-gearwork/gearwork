@@ -69,10 +69,11 @@ impl HttpExecutor {
             request = request.timeout(Duration::from_secs(secs));
         }
 
+        let inner = task.args.get("args").unwrap_or(&task.args);
         if args_in_query {
-            request = request.query(&query_pairs(&task.args));
+            request = request.query(&query_pairs(inner));
         } else {
-            request = request.json(&task.args);
+            request = request.json(inner);
         }
 
         let response = request.send().await.map_err(|e| {

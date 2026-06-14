@@ -128,6 +128,9 @@ pub struct ExecutionView {
     pub status: String,
     /// The final result, present once completed.
     pub result: Option<serde_json::Value>,
+    /// Terminal error message, present when status is `failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// `GET /executions/:id`
@@ -166,6 +169,7 @@ pub async fn get_execution(
         workflow_id: exec.workflow_id,
         status: status_str(exec.status).to_string(),
         result,
+        error: exec.error,
     })
     .into_response())
 }
@@ -261,27 +265,13 @@ pub async fn list_executions(
 
     let mut executions = Vec::with_capacity(page.executions.len());
     for exec in page.executions {
-        // Only a failed run pays for a history read, to surface its error.
-        let error = if exec.status == ExecutionStatus::Failed {
-            state
-                .store
-                .read_history(&exec.execution_id)?
-                .into_iter()
-                .rev()
-                .find_map(|(_, e)| match e {
-                    gearwork_storage::WorkflowEvent::WorkflowFailed { error } => Some(error),
-                    _ => None,
-                })
-        } else {
-            None
-        };
         executions.push(ExecutionSummary {
             execution_id: exec.execution_id.to_string(),
             workflow_id: exec.workflow_id,
             status: status_str(exec.status).to_string(),
             created_at: exec.created_at.to_rfc3339(),
             updated_at: exec.updated_at.to_rfc3339(),
-            error,
+            error: exec.error,
         });
     }
 
@@ -436,6 +426,7 @@ pub async fn wait_execution(
                 workflow_id: exec.workflow_id,
                 status: status_str(exec.status).to_string(),
                 result,
+                error: exec.error,
             })
             .into_response())
         }
@@ -453,6 +444,7 @@ pub async fn wait_execution(
                     workflow_id: exec.workflow_id,
                     status: status_str(exec.status).to_string(),
                     result: None,
+                    error: exec.error,
                 }),
             )
                 .into_response())

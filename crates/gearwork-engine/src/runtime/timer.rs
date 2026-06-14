@@ -66,6 +66,7 @@ impl WorkflowRuntime {
             },
         )?;
         state.status = gearwork_storage::ExecutionStatus::Failed;
+        state.error = Some(error.to_string());
         self.store.put_execution(&state)?;
         Ok(())
     }

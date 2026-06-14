@@ -156,6 +156,20 @@ pub struct ActivityDefinition {
     /// `:concurrency-key` on the call site can override it.
     #[serde(default)]
     pub concurrency_limit: Option<crate::rate_limit::ConcurrencyPolicy>,
+    /// Whether to stream the subprocess's stdout to the activity log endpoint.
+    /// Defaults to `false` because stdout carries the JSON result; logging it
+    /// is usually noise. Set to `true` for activities whose stdout is verbose
+    /// diagnostic output rather than a structured result.
+    #[serde(default)]
+    pub log_stdout: bool,
+    /// Whether to stream the subprocess's stderr to the activity log endpoint.
+    /// Defaults to `true`; stderr is where subprocesses write diagnostics.
+    #[serde(default = "default_log_stderr")]
+    pub log_stderr: bool,
+}
+
+fn default_log_stderr() -> bool {
+    true
 }
 
 impl ActivityDefinition {
@@ -358,6 +372,8 @@ mod tests {
                 rate_limit: None,
                 concurrency_limit: None,
                 auto_cache: None,
+                log_stdout: false,
+                log_stderr: true,
             };
             assert!(def.validate(name).is_err(), "{name} should fail validation");
         }
@@ -378,6 +394,8 @@ mod tests {
             rate_limit: None,
             concurrency_limit: None,
             auto_cache: None,
+            log_stdout: false,
+            log_stderr: true,
         };
         assert!(reg.insert("x", bad).is_err());
         assert!(reg.is_empty());
@@ -394,6 +412,8 @@ mod tests {
             rate_limit: None,
             concurrency_limit: None,
             auto_cache: None,
+            log_stdout: false,
+            log_stderr: true,
         };
         reg.insert("send-email", good).expect("insert");
         assert!(reg.contains("send-email"));

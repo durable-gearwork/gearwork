@@ -28,7 +28,7 @@ tracing.workspace = true
 metrics-exporter-prometheus.workspace = true
 tracing-subscriber.workspace = true
 thiserror.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-reqwest.workspace = true

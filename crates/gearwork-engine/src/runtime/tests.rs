@@ -176,6 +176,8 @@ fn queue_def() -> crate::definition::ActivityDefinition {
         auto_cache: None,
         rate_limit: None,
         concurrency_limit: None,
+        log_stdout: false,
+        log_stderr: true,
     }
 }
 
@@ -237,9 +239,10 @@ async fn expired_lease_reclaims_the_task_and_requeues_it() {
 #[tokio::test]
 async fn exhausted_worker_lost_retries_dead_letter_the_task() {
     let (_dir, rt, _rx) = queue_runtime(queue_def());
-    // max-attempts 1: the first worker-lost failure schedules the single
-    // retry; the second exhausts the policy.
-    let src = r#"(get (run-activity :name "remote" :retry-policy {:initial-interval 0.01 :max-attempts 1}) :error-type)"#;
+    // max-attempts 2 = two total tries: the first worker-lost failure schedules
+    // the single retry; the second try's loss exhausts the policy. (Under the
+    // documented contract `max-attempts 1` would mean no retry at all.)
+    let src = r#"(get (run-activity :name "remote" :retry-policy {:initial-interval 0.01 :max-attempts 2}) :error-type)"#;
     let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
     rt.advance(id).await.expect("advance");
 

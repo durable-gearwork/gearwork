@@ -30,7 +30,7 @@ use crate::executor::{ActivityExecutor, BuiltinExecutor};
 use crate::http::HttpExecutor;
 use crate::memo::MemoStore;
 use crate::rate_limit::{ConcurrencyGuard, ConcurrencyLimiter, RateLimiter};
-use crate::subprocess::SubprocessExecutor;
+use crate::subprocess::{ActivityLogger, SubprocessExecutor};
 
 /// The dead-letter queue. A task whose name has no definition lands here, so an
 /// operator can poll `GET /queues/gw-errors/poll` and see exactly what was
@@ -134,7 +134,7 @@ impl ActivityDispatcher {
     pub fn new(store: Arc<Store>) -> Self {
         Self {
             builtins: BuiltinExecutor::new(),
-            subprocess: Arc::new(SubprocessExecutor),
+            subprocess: Arc::new(SubprocessExecutor::new()),
             http: Arc::new(HttpExecutor::new()),
             registry: ActivityRegistry::new(),
             store,
@@ -142,6 +142,12 @@ impl ActivityDispatcher {
             rate_limiter: None,
             concurrency_limiter: None,
         }
+    }
+
+    /// Attaches an activity logger so subprocess output is streamed to the API.
+    pub fn with_activity_logger(mut self, logger: ActivityLogger) -> Self {
+        self.subprocess = Arc::new(SubprocessExecutor::new().with_logger(logger));
+        self
     }
 
     /// Builds a dispatcher with a pre-populated builtin registry.
@@ -365,7 +371,7 @@ impl ActivityDispatcher {
             }
             ActivitySpec::Subprocess { cmd, args, env } => {
                 metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "subprocess").increment(1);
-                let result = self.subprocess.execute_defined(cmd, args, env, &task).await;
+                let result = self.subprocess.execute_defined(cmd, args, env, &task, def.log_stdout, def.log_stderr).await;
                 self.finish_immediate(&task, result, started, concurrency_guard).await
             }
             ActivitySpec::Http {
@@ -532,7 +538,7 @@ mod tests {
         let mut d = ActivityDispatcher::new(store);
         d.register_builtin("ping", |_| Ok(serde_json::json!("pong")));
         let out = d
-            .dispatch(task(ActivityKind::Activity, "ping", serde_json::json!({})))
+            .dispatch(task(ActivityKind::Activity, "ping", serde_json::json!({"args": {}})))
             .await
             .expect("dispatch");
         match out {
@@ -545,7 +551,7 @@ mod tests {
     async fn unknown_activity_errors_and_dead_letters() {
         let (_dir, store) = temp_store();
         let d = ActivityDispatcher::new(store.clone());
-        let t = task(ActivityKind::Activity, "NoSuchThing", serde_json::json!({}));
+        let t = task(ActivityKind::Activity, "NoSuchThing", serde_json::json!({"args": {}}));
         let aid = t.activity_id;
         let out = d.dispatch(t).await.expect("dispatch");
         match out {
@@ -585,6 +591,8 @@ mod tests {
                     rate_limit: None,
                     concurrency_limit: None,
                     auto_cache: None,
+                    log_stdout: false,
+                    log_stderr: true,
                 },
             )
             .expect("insert");
@@ -593,7 +601,7 @@ mod tests {
         let t = task(
             ActivityKind::Activity,
             "send-email",
-            serde_json::json!({"to": "ada@example.com"}),
+            serde_json::json!({"args": {"to": "ada@example.com"}}),
         );
         let aid = t.activity_id;
         let out = d.dispatch(t).await.expect("dispatch");
@@ -626,6 +634,8 @@ mod tests {
                     rate_limit: None,
                     concurrency_limit: None,
                     auto_cache: None,
+                    log_stdout: false,
+                    log_stderr: true,
                 },
             )
             .expect("insert");
@@ -634,7 +644,7 @@ mod tests {
         let t = task(
             ActivityKind::Activity,
             "passthrough",
-            serde_json::json!({"n": 1}),
+            serde_json::json!({"args": {"n": 1}}),
         );
         let out = d.dispatch(t).await.expect("dispatch");
         match out {
@@ -660,7 +670,7 @@ mod tests {
             Ok(serde_json::json!("result"))
         });
 
-        let mut t = task(ActivityKind::Activity, "expensive", serde_json::json!({}));
+        let mut t = task(ActivityKind::Activity, "expensive", serde_json::json!({"args": {}}));
         t.cache_key = Some("the-key".into());
 
         // First call runs the builtin and caches the result.
@@ -669,7 +679,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Second call hits the cache; the builtin is not invoked again.
-        let mut t2 = task(ActivityKind::Activity, "expensive", serde_json::json!({}));
+        let mut t2 = task(ActivityKind::Activity, "expensive", serde_json::json!({"args": {}}));
         t2.cache_key = Some("the-key".into());
         let out = d.dispatch(t2).await.expect("dispatch 2");
         match out {
@@ -727,6 +737,8 @@ mod tests {
                     auto_cache: Some(AutoCacheConfig { ttl_seconds: 300 }),
                     rate_limit: None,
                     concurrency_limit: None,
+                    log_stdout: false,
+                    log_stderr: true,
                 },
             )
             .expect("insert");
@@ -735,10 +747,10 @@ mod tests {
             .expect("memo");
         let d = ActivityDispatcher::new(store).with_registry(registry).with_memo(memo);
 
-        let args = serde_json::json!({"name": "ada"});
-        let expected_key = derive_cache_key("greet", &args);
+        let task_args = serde_json::json!({"args": {"name": "ada"}});
+        let expected_key = derive_cache_key("greet", &task_args);
 
-        let mut t = task(ActivityKind::Activity, "greet", args);
+        let mut t = task(ActivityKind::Activity, "greet", task_args);
         // No explicit cache key.
         assert!(t.cache_key.is_none());
 
@@ -753,7 +765,7 @@ mod tests {
         let out2 = d.dispatch(t).await.expect("dispatch 2");
         match out2 {
             ActivityDispatchOutcome::Immediate(v) => {
-                // The value came from cache — result is the args echo from `cat`.
+                // The value came from cache — result is the inner args echo from `cat`.
                 assert_eq!(v, serde_json::json!({"name": "ada"}));
             }
             other => panic!("expected Immediate from cache, got {other:?}"),
@@ -787,6 +799,8 @@ mod tests {
                     auto_cache: Some(AutoCacheConfig { ttl_seconds: 300 }),
                     rate_limit: None,
                     concurrency_limit: None,
+                    log_stdout: false,
+                    log_stderr: true,
                 },
             )
             .expect("insert");
@@ -796,7 +810,8 @@ mod tests {
         let d = ActivityDispatcher::new(store).with_registry(registry).with_memo(memo);
 
         // Supply an explicit key; auto_cache must not overwrite it.
-        let mut t = task(ActivityKind::Activity, "greet", serde_json::json!({"name": "ada"}));
+        let task_args = serde_json::json!({"args": {"name": "ada"}});
+        let mut t = task(ActivityKind::Activity, "greet", task_args.clone());
         t.cache_key = Some("my-explicit-key".into());
 
         let _ = d.dispatch(t).await.expect("dispatch");
@@ -805,7 +820,7 @@ mod tests {
         let explicit = d.memo.as_ref().unwrap().get("my-explicit-key").await.expect("get");
         assert!(explicit.is_some(), "explicit key must be cached");
 
-        let auto_key = derive_cache_key("greet", &serde_json::json!({"name": "ada"}));
+        let auto_key = derive_cache_key("greet", &task_args);
         let auto = d.memo.as_ref().unwrap().get(&auto_key).await.expect("get");
         assert!(auto.is_none(), "auto-cache key must not be populated when explicit key was supplied");
     }
@@ -817,7 +832,7 @@ mod tests {
         let t = task(
             ActivityKind::Subprocess,
             "sh",
-            serde_json::json!({"cmd": "sh", "args": ["-c", "echo '{\"done\":1}'"]}),
+            serde_json::json!({"args": {"cmd": "sh", "args": ["-c", "echo '{\"done\":1}'"]}}),
         );
         let out = d.dispatch(t).await.expect("dispatch");
         match out {
