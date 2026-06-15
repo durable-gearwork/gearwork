@@ -194,7 +194,7 @@ Inline subprocesses remain available without a definition: a `(run-subprocess :c
 
 ### Undefined names
 
-Calling an activity with no definition (and no registered builtin) is an error, not a silent enqueue. The activity fails immediately with a non-retryable `unknown-activity` error — the workflow sees the standard error literal and can route around it — and the task is preserved on the reserved `gw-errors` dead-letter queue, where `GET /queues/gw-errors/poll` shows exactly what was dropped and why. A typo in an activity name therefore surfaces on the first dispatch instead of hanging a workflow forever. Queue names starting with `gw-` are reserved for the engine.
+Calling an activity with no definition (and no registered builtin) is an error, not a silent enqueue. The activity fails immediately with a non-retryable `unknown-activity` error — the workflow sees the standard error literal and can route around it — and the task is preserved on the reserved `gw-errors` dead-letter queue, where the non-consuming peek `GET /queues/gw-errors` shows exactly what was dropped and why (and `POST /queues/gw-errors/:task_id/requeue` recovers it once fixed). A typo in an activity name therefore surfaces on the first dispatch instead of hanging a workflow forever. Queue names starting with `gw-` are reserved for the engine.
 
 ---
 

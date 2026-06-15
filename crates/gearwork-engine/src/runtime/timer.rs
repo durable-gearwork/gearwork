@@ -320,15 +320,18 @@ impl WorkflowRuntime {
     }
 
     /// Ticks the wheel and acts on every fired timer.
-    pub(crate) async fn process_timers(&self) -> Result<(), EngineError> {
+    /// Fires every timer now due. Returns `true` if at least one timer fired,
+    /// so the caller can treat the tick as activity for idle tracking.
+    pub(crate) async fn process_timers(&self) -> Result<bool, EngineError> {
         let fired = {
             let mut wheel = self.timer_wheel.lock().await;
             wheel.tick(Utc::now())
         };
+        let did_work = !fired.is_empty();
         for entry in fired {
             self.fire_timer(entry).await?;
         }
-        Ok(())
+        Ok(did_work)
     }
 
     /// Acts on one fired timer entry. Also called at startup for timers that

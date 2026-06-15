@@ -1,0 +1,23 @@
+# Activity definitions for the error_handling workflow.
+#
+# The retry policy lives in the workflow source (see error_handling.gw) so the
+# branching example is self-contained, but you can also set defaults here; the
+# per-call :retry-policy overrides them.
+
+[activities.charge-card]
+type            = "http"
+method          = "POST"
+url             = "https://payments.example.com/charge"
+timeout_seconds = 30
+
+[activities.record-failed-payment]
+type            = "http"
+method          = "POST"
+url             = "https://api.example.com/payments/failed"
+timeout_seconds = 30
+
+[activities.fulfil-order]
+type            = "http"
+method          = "POST"
+url             = "https://api.example.com/orders/fulfil"
+timeout_seconds = 30

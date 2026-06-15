@@ -1,0 +1,22 @@
+# Activity definitions for the parallel workflow.
+#
+# Three independent HTTP lookups. Because no activity's args reference another's
+# result, the engine dispatches all three in the same cycle.
+
+[activities.fetch-weather]
+type            = "http"
+method          = "GET"
+url             = "https://api.example.com/weather"
+timeout_seconds = 30
+
+[activities.fetch-headlines]
+type            = "http"
+method          = "GET"
+url             = "https://api.example.com/headlines"
+timeout_seconds = 30
+
+[activities.fetch-quote]
+type            = "http"
+method          = "GET"
+url             = "https://api.example.com/quote"
+timeout_seconds = 30

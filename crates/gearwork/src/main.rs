@@ -48,6 +48,37 @@ struct ServeArgs {
     /// files define a name the server fails at startup.
     #[arg(long)]
     activities_file: Option<std::path::PathBuf>,
+    /// Shut down after this much wall-clock time, regardless of activity.
+    /// Accepts durations like `30s`, `5m`, `1h`, `2d`.
+    #[arg(long, value_parser = parse_duration)]
+    die_after: Option<std::time::Duration>,
+    /// Shut down once the engine has been idle (no events handled and no timers
+    /// fired) for this long. Accepts durations like `30s`, `5m`, `1h`.
+    #[arg(long, value_parser = parse_duration)]
+    die_when_idle: Option<std::time::Duration>,
+}
+
+/// Parses a human-friendly duration such as `30s`, `5m`, `1h`, or `2d`.
+///
+/// A bare number is rejected: the unit is required so `--die-after 30` cannot
+/// be silently read as either seconds or milliseconds.
+fn parse_duration(s: &str) -> Result<std::time::Duration, String> {
+    let s = s.trim();
+    let split = s
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(|| format!("missing time unit in `{s}` (try `30s`, `5m`, `1h`)"))?;
+    let (num, unit) = s.split_at(split);
+    let value: u64 = num
+        .parse()
+        .map_err(|_| format!("invalid number in duration `{s}`"))?;
+    let secs = match unit {
+        "s" | "sec" | "secs" => value,
+        "m" | "min" | "mins" => value * 60,
+        "h" | "hr" | "hrs" => value * 3600,
+        "d" | "day" | "days" => value * 86_400,
+        other => return Err(format!("unknown time unit `{other}` (use s, m, h, or d)")),
+    };
+    Ok(std::time::Duration::from_secs(secs))
 }
 
 #[tokio::main]
@@ -167,13 +198,21 @@ async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(move || make_eval_config(&memo))
     };
 
-    let runtime = WorkflowRuntime::new(
+    // Shared "last activity" clock (unix millis), seeded to now. The engine
+    // stamps it on every event/timer; the idle watcher reads it. Only attached
+    // when `--die-when-idle` is in play, so the common path pays nothing.
+    let activity_clock = Arc::new(std::sync::atomic::AtomicI64::new(now.timestamp_millis()));
+
+    let mut runtime = WorkflowRuntime::new(
         store.clone(),
         dispatcher,
         timer_wheel,
         config_factory,
         engine_tx.clone(),
     );
+    if args.die_when_idle.is_some() {
+        runtime = runtime.with_activity_clock(activity_clock.clone());
+    }
 
     let cancel = CancellationToken::new();
 
@@ -233,8 +272,54 @@ async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         })
     };
 
-    wait_for_shutdown().await;
-    tracing::info!("shutdown signal received; stopping");
+    // `--die-after`: fire `cancel` once the deadline passes.
+    if let Some(after) = args.die_after {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::time::sleep(after) => {
+                    tracing::info!(after = ?after, "die-after deadline reached; stopping");
+                    cancel.cancel();
+                }
+            }
+        });
+    }
+
+    // `--die-when-idle`: poll the activity clock and stop after the idle window
+    // elapses with no engine activity.
+    if let Some(idle) = args.die_when_idle {
+        let cancel = cancel.clone();
+        let clock = activity_clock.clone();
+        let idle_ms = idle.as_millis() as i64;
+        // Check a few times per window so we react promptly without busy-looping.
+        let poll = (idle / 4).max(std::time::Duration::from_secs(1));
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(poll) => {}
+                }
+                let last = clock.load(std::sync::atomic::Ordering::Relaxed);
+                let elapsed = chrono::Utc::now().timestamp_millis() - last;
+                if elapsed >= idle_ms {
+                    tracing::info!(idle = ?idle, "die-when-idle window elapsed; stopping");
+                    cancel.cancel();
+                    return;
+                }
+            }
+        });
+    }
+
+    // Wait for an OS signal or for a watcher above to trip the token.
+    tokio::select! {
+        _ = wait_for_shutdown() => {
+            tracing::info!("shutdown signal received; stopping");
+        }
+        _ = cancel.cancelled() => {
+            tracing::info!("internal shutdown triggered; stopping");
+        }
+    }
     cancel.cancel();
 
     let _ = server_handle.await;
@@ -306,6 +391,35 @@ async fn wait_for_shutdown() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_duration;
+    use std::time::Duration;
+
+    #[test]
+    fn parses_each_unit() {
+        assert_eq!(parse_duration("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration("5m").unwrap(), Duration::from_secs(300));
+        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
+        assert_eq!(parse_duration("2d").unwrap(), Duration::from_secs(172_800));
+    }
+
+    #[test]
+    fn accepts_long_unit_aliases_and_whitespace() {
+        assert_eq!(parse_duration("10sec").unwrap(), Duration::from_secs(10));
+        assert_eq!(parse_duration("  2mins ").unwrap(), Duration::from_secs(120));
+        assert_eq!(parse_duration("3hrs").unwrap(), Duration::from_secs(10_800));
+    }
+
+    #[test]
+    fn rejects_bare_number_and_bad_unit() {
+        assert!(parse_duration("30").is_err());
+        assert!(parse_duration("5x").is_err());
+        assert!(parse_duration("s").is_err());
+        assert!(parse_duration("").is_err());
     }
 }
 

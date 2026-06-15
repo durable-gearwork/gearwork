@@ -11,6 +11,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::Utc;
+
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -69,6 +71,11 @@ pub struct WorkflowRuntime {
     /// reaches a terminal state. Without this the residual fold would rescan the
     /// whole event log every turn — O(n²) over a long synchronous run.
     pub(crate) history_digests: Arc<Mutex<HashMap<ExecutionId, HistoryDigest>>>,
+    /// Optional "last activity" clock (unix millis). When set, the run loop
+    /// stamps it every time it does real work — handling an engine event or
+    /// firing at least one timer. The host reads it to implement idle
+    /// shutdown; the engine itself never reads it.
+    pub(crate) activity_clock: Option<Arc<std::sync::atomic::AtomicI64>>,
 }
 
 impl WorkflowRuntime {
@@ -93,7 +100,16 @@ impl WorkflowRuntime {
             scheduled_retries: Arc::new(Mutex::new(HashMap::new())),
             child_map: Arc::new(Mutex::new(HashMap::new())),
             history_digests: Arc::new(Mutex::new(HashMap::new())),
+            activity_clock: None,
         }
+    }
+
+    /// Attaches an activity clock the run loop will stamp (with unix-millis)
+    /// whenever it handles an event or fires a timer. Used by the host to
+    /// detect idleness; leave unset to disable the bookkeeping entirely.
+    pub fn with_activity_clock(mut self, clock: Arc<std::sync::atomic::AtomicI64>) -> Self {
+        self.activity_clock = Some(clock);
+        self
     }
 
     /// The store handle, for callers that need to read state (e.g. the HTTP
@@ -142,11 +158,16 @@ impl WorkflowRuntime {
                     return Ok(());
                 }
                 _ = ticker.tick() => {
-                    self.process_timers().await?;
+                    if self.process_timers().await? {
+                        self.mark_activity();
+                    }
                 }
                 maybe_event = rx.recv() => {
                     match maybe_event {
-                        Some(event) => self.handle_event(event).await?,
+                        Some(event) => {
+                            self.mark_activity();
+                            self.handle_event(event).await?;
+                        }
                         None => {
                             // All senders dropped — nothing more will arrive.
                             tracing::info!("engine channel closed; loop exiting");
@@ -155,6 +176,16 @@ impl WorkflowRuntime {
                     }
                 }
             }
+        }
+    }
+
+    /// Stamps the activity clock with the current time, if one is attached.
+    fn mark_activity(&self) {
+        if let Some(clock) = &self.activity_clock {
+            clock.store(
+                Utc::now().timestamp_millis(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
 

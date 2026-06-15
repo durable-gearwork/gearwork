@@ -1,0 +1,18 @@
+# Activity definitions for the sequential workflow.
+#
+# Both activities are HTTP-backed here for illustration. The engine sends the
+# workflow's :args map as the JSON request body and parses the JSON response
+# as the activity result. Swap in your own endpoints, or change `type` to
+# "subprocess" and point `cmd` at a wrapper script.
+
+[activities.fetch-user]
+type            = "http"
+method          = "POST"
+url             = "https://api.example.com/users/lookup"
+timeout_seconds = 30
+
+[activities.fetch-orders]
+type            = "http"
+method          = "POST"
+url             = "https://api.example.com/orders/by-user"
+timeout_seconds = 30

@@ -1,0 +1,31 @@
+; Error handling: branch on a permanently-failed activity.
+;
+; The `charge-card` activity declares a retry policy: retry transient failures up
+; to five times with exponential backoff, but never retry a "card-declined"
+; error. When an activity fails permanently — either because the error is
+; non-retryable or the retries are exhausted — Gearwork substitutes an error
+; literal of the shape {:error true :error-type "..." :message "..."} in place of
+; the activity result. The workflow tests for that and routes accordingly.
+;
+; Note: :max-attempts is the total number of tries, not the retry count. With
+; :max-attempts 5, charge-card runs at most once plus four retries.
+;
+; Run with:
+;   gearwork run --dir examples/error_handling \
+;                --workflow error-handling \
+;                --params '{"amount":4200,"token":"tok_visa"}'
+
+(defworkflow error-handling [amount token]
+  (let [result (run-activity :name "charge-card"
+                             :args {:amount amount :token token}
+                             :retry-policy {:initial-interval 1
+                                            :backoff-coefficient 2.0
+                                            :max-attempts 5
+                                            :non-retryable ["card-declined"]})]
+    (if (get result :error)
+      ; The charge failed for good — record the failure and notify.
+      (run-activity :name "record-failed-payment"
+                    :args {:reason (get result :error-type)})
+      ; The charge succeeded — fulfil the order.
+      (run-activity :name "fulfil-order"
+                    :args {:charge-id (get result :id)}))))
