@@ -20,6 +20,7 @@ use uuid::Uuid;
 use gearwork_storage::{ExecutionId, ExecutionStatus, Store};
 
 use crate::dispatcher::ActivityDispatcher;
+use crate::engine::HistoryDigest;
 use crate::error::EngineError;
 use crate::events::EngineEvent;
 use crate::timer::TimerWheel;
@@ -63,6 +64,11 @@ pub struct WorkflowRuntime {
     pub(crate) scheduled_retries: Arc<Mutex<HashMap<Uuid, u32>>>,
     /// Maps child execution ids to their waiting parent + activity id.
     pub(crate) child_map: ChildMap,
+    /// Per-execution incremental history fold, reused across advances so a turn
+    /// scans only events appended since the last one. Dropped when an execution
+    /// reaches a terminal state. Without this the residual fold would rescan the
+    /// whole event log every turn — O(n²) over a long synchronous run.
+    pub(crate) history_digests: Arc<Mutex<HashMap<ExecutionId, HistoryDigest>>>,
 }
 
 impl WorkflowRuntime {
@@ -86,6 +92,7 @@ impl WorkflowRuntime {
             engine_tx,
             scheduled_retries: Arc::new(Mutex::new(HashMap::new())),
             child_map: Arc::new(Mutex::new(HashMap::new())),
+            history_digests: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

@@ -5,11 +5,20 @@ use uuid::Uuid;
 
 use crate::activity::{ActivityKind, ActivityTask};
 use crate::dispatcher::ActivityDispatchOutcome;
-use crate::engine::{residualize, ResidualizeOutcome};
+use crate::engine::{residualize_with_digest, HistoryDigest, ResidualizeOutcome};
 use crate::error::EngineError;
 use crate::events::EngineEvent;
 
 use super::WorkflowRuntime;
+
+/// How an advance turn ended, so [`advance`](WorkflowRuntime::advance) knows
+/// whether to retire or retain the execution's history digest.
+enum Disposition {
+    /// The execution completed or failed — it will never advance again.
+    Terminal,
+    /// The execution is waiting on external work (or hit the per-turn bound).
+    Suspended,
+}
 
 impl WorkflowRuntime {
     /// Advances one execution as far as it can go this turn.
@@ -24,14 +33,56 @@ impl WorkflowRuntime {
         if self.execution_is_terminal(&execution_id)? {
             return Ok(());
         }
+        // Take this execution's incremental history fold out of the cache for
+        // the duration of the turn (or start a fresh one). It is reused across
+        // every loop iteration below, so each `residualize_with_digest` scans
+        // only events appended since the previous pass instead of the whole log.
+        let mut digest = {
+            let mut cache = self.history_digests.lock().await;
+            cache.remove(&execution_id).unwrap_or_default()
+        };
+        let result = self
+            .advance_loop(execution_id, &mut digest)
+            .await;
+        // A completed/failed execution will never advance again, so drop its
+        // digest; otherwise return it to the cache for the next turn.
+        match &result {
+            Ok(Disposition::Terminal) => {}
+            _ => {
+                self.history_digests
+                    .lock()
+                    .await
+                    .insert(execution_id, digest);
+            }
+        }
+        result.map(|_| ())
+    }
+
+    /// The synchronous advance loop, factored out so [`advance`](Self::advance)
+    /// can manage the per-execution [`HistoryDigest`] around it regardless of
+    /// how the loop exits.
+    async fn advance_loop(
+        &self,
+        execution_id: ExecutionId,
+        digest: &mut HistoryDigest,
+    ) -> Result<Disposition, EngineError> {
         // Bound the synchronous loop so a pathological workflow cannot spin
         // forever in one turn; anything still pending yields to the channel.
-        for _ in 0..10_000 {
-            let outcome = residualize(
+        for iteration in 0..10_000 {
+            // Each iteration may drive several synchronous fjall writes, which
+            // block the calling thread when the store applies backpressure.
+            // Yield periodically so the runtime can poll the listener, drain
+            // the engine channel, and let the store's flush workers make
+            // progress instead of starving behind a hot reduction loop.
+            if iteration > 0 && iteration % 64 == 0 {
+                tokio::task::yield_now().await;
+            }
+            let outcome = residualize_with_digest(
                 &self.store,
                 &execution_id,
                 self.config_factory.as_ref(),
                 self.dispatcher.registry(),
+                digest,
             )
             .await?;
             match outcome {
@@ -52,7 +103,7 @@ impl WorkflowRuntime {
                             })
                             .await;
                     }
-                    return Ok(());
+                    return Ok(Disposition::Terminal);
                 }
                 ResidualizeOutcome::Failed { .. } => {
                     // Failed child: inject an error into the parent.
@@ -80,7 +131,7 @@ impl WorkflowRuntime {
                             })
                             .await;
                     }
-                    return Ok(());
+                    return Ok(Disposition::Terminal);
                 }
                 ResidualizeOutcome::Suspended { tasks, retries } => {
                     // Schedule retries on the wheel, deduping so a re-advance
@@ -116,12 +167,14 @@ impl WorkflowRuntime {
                     // If a synchronous result landed, loop and re-advance.
                     // Otherwise the execution waits for an external event.
                     if !made_progress {
-                        return Ok(());
+                        return Ok(Disposition::Suspended);
                     }
                 }
             }
         }
-        Ok(())
+        // Hit the per-turn iteration bound with work still pending; the digest
+        // is kept so the next turn resumes the incremental fold.
+        Ok(Disposition::Suspended)
     }
 
     /// Dispatches one task. Returns `true` if a synchronous result (or sleep

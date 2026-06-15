@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use uuid::Uuid;
 
-use gearwork_storage::{ExecutionId, Store, WorkflowEvent};
+use gearwork_storage::{ActivityError, ExecutionId};
 use trongoscript_parser::Expr;
 
 use crate::definition::ActivityRegistry;
@@ -50,28 +50,21 @@ pub fn policy_for(
 /// A failure whose activity has *also* since completed (a retry succeeded) is
 /// ignored — the completion already resolved it.
 pub(super) fn resolve_failures(
-    store: &Store,
     execution_id: &ExecutionId,
     residual: &Expr,
     completed: &HashMap<Uuid, serde_json::Value>,
+    fail_counts: &HashMap<Uuid, u32>,
+    last_error: &HashMap<Uuid, ActivityError>,
     registry: &ActivityRegistry,
 ) -> Result<ResolvedFailures, EngineError> {
     use std::collections::hash_map::Entry;
-
-    // Count failures per activity and remember the latest error.
-    let mut fail_counts: HashMap<Uuid, u32> = HashMap::new();
-    let mut last_error: HashMap<Uuid, gearwork_storage::ActivityError> = HashMap::new();
-    for (_seq, event) in store.read_history(execution_id)? {
-        if let WorkflowEvent::ActivityFailed { activity_id, error } = event {
-            *fail_counts.entry(activity_id).or_insert(0) += 1;
-            last_error.insert(activity_id, error);
-        }
-    }
 
     let mut error_literals = HashMap::new();
     let mut retries = Vec::new();
 
     for (activity_id, count) in fail_counts {
+        let activity_id = *activity_id;
+        let count = *count;
         // A failure already superseded by a completion needs no action.
         if completed.contains_key(&activity_id) {
             continue;

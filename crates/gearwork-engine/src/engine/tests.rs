@@ -5,7 +5,8 @@ use gearwork_storage::{ExecutionId, ExecutionState, Store, WorkflowEvent};
 use crate::definition::ActivityRegistry;
 use crate::retry::RetryPolicy;
 
-use super::residualize::residualize;
+use super::digest::HistoryDigest;
+use super::residualize::{residualize, residualize_with_digest};
 use super::types::ResidualizeOutcome;
 
 fn temp_store() -> (tempfile::TempDir, Store) {
@@ -301,4 +302,88 @@ async fn exhausted_retries_fail_permanently_with_error_literal() {
         }
         other => panic!("expected Completed with the error literal, got {other:?}"),
     }
+}
+
+// --- Incremental history digest -----------------------------------------
+
+/// A digest reused across passes must produce the same outcome as the
+/// from-scratch path. This is the correctness contract for the O(n²) fix:
+/// folding only the tail each turn cannot change what residualization decides.
+#[tokio::test]
+async fn reused_digest_matches_from_scratch() {
+    let (_dir, store) = temp_store();
+    let id = start(&store, r#"(run-activity :name "Foo" :args {})"#);
+
+    let mut digest = HistoryDigest::default();
+    // Pass 1 with the persistent digest: suspends on the activity.
+    let outcome = residualize_with_digest(&store, &id, &default_config, &no_defs(), &mut digest)
+        .await
+        .expect("pass 1");
+    let aid = match outcome {
+        ResidualizeOutcome::Suspended { tasks, .. } => {
+            tasks.into_iter().next().expect("a task").activity_id
+        }
+        other => panic!("expected Suspended, got {other:?}"),
+    };
+
+    store
+        .append_event(
+            &id,
+            &WorkflowEvent::ActivityCompleted {
+                activity_id: aid,
+                result: serde_json::json!(42),
+            },
+        )
+        .expect("complete");
+
+    // Pass 2 reuses the same digest — it folds only the new completion event,
+    // yet must reach the same Completed outcome the full-scan path would.
+    let outcome = residualize_with_digest(&store, &id, &default_config, &no_defs(), &mut digest)
+        .await
+        .expect("pass 2");
+    match outcome {
+        ResidualizeOutcome::Completed { result } => assert_eq!(result, serde_json::json!(42)),
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+/// The digest's scheduled-id set must survive across passes so an activity that
+/// is already in flight is never dispatched a second time. Re-running the same
+/// suspended pass with the same digest yields zero new tasks and writes no
+/// duplicate scheduling event.
+#[tokio::test]
+async fn reused_digest_does_not_reschedule() {
+    let (_dir, store) = temp_store();
+    let id = start(&store, r#"(run-activity :name "Foo" :args {})"#);
+    let mut digest = HistoryDigest::default();
+
+    let first = residualize_with_digest(&store, &id, &default_config, &no_defs(), &mut digest)
+        .await
+        .expect("pass 1");
+    let tasks = match first {
+        ResidualizeOutcome::Suspended { tasks, .. } => tasks,
+        other => panic!("expected Suspended, got {other:?}"),
+    };
+    assert_eq!(tasks.len(), 1, "first pass dispatches the activity once");
+
+    // No new history, same digest: the activity is already scheduled, so the
+    // second pass must dispatch nothing.
+    let second = residualize_with_digest(&store, &id, &default_config, &no_defs(), &mut digest)
+        .await
+        .expect("pass 2");
+    match second {
+        ResidualizeOutcome::Suspended { tasks, .. } => {
+            assert!(tasks.is_empty(), "must not re-dispatch a scheduled activity");
+        }
+        other => panic!("expected Suspended, got {other:?}"),
+    }
+
+    // History carries exactly one ActivityScheduled event — no duplicate write.
+    let scheduled = store
+        .read_history(&id)
+        .expect("history")
+        .into_iter()
+        .filter(|(_, e)| matches!(e, WorkflowEvent::ActivityScheduled { .. }))
+        .count();
+    assert_eq!(scheduled, 1);
 }

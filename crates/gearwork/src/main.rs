@@ -183,14 +183,35 @@ async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let loop_handle = {
+    // Run the engine on its own dedicated runtime, on a separate OS thread,
+    // rather than sharing the main `#[tokio::main]` runtime that also serves
+    // HTTP. The store (fjall) applies write backpressure by sleeping the
+    // calling thread; isolating the engine here means a wedged store parks the
+    // engine's own threads, not the workers serving `/healthz` and the API.
+    let engine_thread = {
         let runtime = runtime.clone();
         let cancel = cancel.clone();
-        tokio::spawn(async move {
-            if let Err(e) = runtime.run(engine_rx, cancel).await {
-                tracing::error!("engine loop error: {e}");
-            }
-        })
+        std::thread::Builder::new()
+            .name("gearwork-engine".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .thread_name("gearwork-engine-worker")
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        tracing::error!("failed to build engine runtime: {e}");
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    if let Err(e) = runtime.run(engine_rx, cancel).await {
+                        tracing::error!("engine loop error: {e}");
+                    }
+                });
+            })
+            .expect("spawn engine thread")
     };
 
     let mut app_state =
@@ -216,8 +237,13 @@ async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("shutdown signal received; stopping");
     cancel.cancel();
 
-    let _ = loop_handle.await;
     let _ = server_handle.await;
+    // The engine runs on its own thread/runtime; join it off the async worker
+    // so we do not block this thread waiting on it.
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = engine_thread.join();
+    })
+    .await;
     store.flush()?;
     tracing::info!("flushed; goodbye");
     Ok(())

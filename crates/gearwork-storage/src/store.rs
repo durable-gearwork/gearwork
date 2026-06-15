@@ -80,7 +80,20 @@ impl Store {
     /// subsequent opens. Fjall's own write-ahead log provides durability, so we
     /// do not layer another WAL on top.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let keyspace = Config::new(path).open()?;
+        // Fjall throttles writes by sleeping the *calling* thread (10ms at a
+        // time) once the in-memory write buffer saturates. Under a burst of
+        // synchronous appends — e.g. a workflow emitting many save-result /
+        // append-result steps in one engine turn — the default 64 MiB buffer
+        // fills faster than the flush workers can drain it, and the engine
+        // thread spins in that backpressure loop. Give the buffer real
+        // headroom and dedicate more flush workers so it drains promptly.
+        //
+        // These are deliberately generous for a single-server design; the
+        // memtables live in RAM, so the ceiling is bounded by host memory.
+        let keyspace = Config::new(path)
+            .max_write_buffer_size(512 * 1_024 * 1_024)
+            .flush_workers(4)
+            .open()?;
         let opts = PartitionCreateOptions::default();
         let executions = keyspace.open_partition("executions", opts.clone())?;
         let history = keyspace.open_partition("history", opts.clone())?;
@@ -344,6 +357,42 @@ impl Store {
         let prefix = *execution_id.as_bytes();
         let mut out = Vec::new();
         for item in self.history.prefix(prefix) {
+            let (key, value) = item?;
+            if key.len() != 24 {
+                return Err(StorageError::MalformedKey {
+                    partition: "history",
+                    detail: format!("expected 24-byte key, got {}", key.len()),
+                });
+            }
+            let mut seq_bytes = [0u8; 8];
+            seq_bytes.copy_from_slice(&key[16..24]);
+            let seq = u64::from_be_bytes(seq_bytes);
+            let event: WorkflowEvent =
+                serde_json::from_slice(&value).map_err(StorageError::Deserialize)?;
+            out.push((seq, event));
+        }
+        Ok(out)
+    }
+
+    /// Reads only the history events whose sequence number is strictly greater
+    /// than `after`, in sequence order.
+    ///
+    /// This is the incremental counterpart to [`read_history`](Self::read_history):
+    /// a caller that has already folded events up to and including `after` can
+    /// pull just the tail instead of rescanning the whole log. That turns the
+    /// engine's per-turn residualization from O(history) into O(new events).
+    pub fn read_history_from(
+        &self,
+        execution_id: &ExecutionId,
+        after: SequenceNumber,
+    ) -> Result<Vec<(SequenceNumber, WorkflowEvent)>, StorageError> {
+        // Lower bound is the first sequence strictly after `after`; saturating
+        // so `after == u64::MAX` yields an empty (start > end) range rather than
+        // wrapping to 0 and rescanning everything.
+        let start = Self::history_key(execution_id, after.saturating_add(1));
+        let end = Self::history_key(execution_id, SequenceNumber::MAX);
+        let mut out = Vec::new();
+        for item in self.history.range(start..=end) {
             let (key, value) = item?;
             if key.len() != 24 {
                 return Err(StorageError::MalformedKey {

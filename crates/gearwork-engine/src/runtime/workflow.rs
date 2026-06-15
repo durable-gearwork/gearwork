@@ -145,6 +145,9 @@ impl WorkflowRuntime {
         )?;
         state.status = ExecutionStatus::Cancelled;
         self.store.put_execution(&state)?;
+        // A cancelled execution will never advance again; drop its in-memory
+        // history digest so the cache does not retain it forever.
+        self.history_digests.lock().await.remove(&execution_id);
         Ok(())
     }
 

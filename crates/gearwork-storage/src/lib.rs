@@ -91,6 +91,53 @@ mod tests {
     }
 
     #[test]
+    fn read_history_from_returns_only_the_tail() {
+        let (_dir, store) = temp_store();
+        let id = ExecutionId::new();
+        for i in 0..6 {
+            store.append_event(&id, &completed(i)).expect("append");
+        }
+
+        // Strictly-after semantics: `after = 2` skips seqs 0,1,2 and yields 3,4,5.
+        let tail = store.read_history_from(&id, 2).expect("tail");
+        let seqs: Vec<u64> = tail.iter().map(|(s, _)| *s).collect();
+        assert_eq!(seqs, vec![3, 4, 5]);
+
+        // `after = last seq` yields nothing; `after = MAX` must not wrap to 0.
+        assert!(store.read_history_from(&id, 5).expect("empty").is_empty());
+        assert!(store
+            .read_history_from(&id, u64::MAX)
+            .expect("saturated")
+            .is_empty());
+
+        // The full scan still sees all six.
+        assert_eq!(store.read_history(&id).expect("full").len(), 6);
+    }
+
+    #[test]
+    fn read_history_from_is_isolated_per_execution() {
+        let (_dir, store) = temp_store();
+        let a = ExecutionId::new();
+        let b = ExecutionId::new();
+        for i in 0..4 {
+            store.append_event(&a, &completed(i)).expect("a");
+            store.append_event(&b, &completed(100 + i)).expect("b");
+        }
+        // a's tail past seq 1 must not leak b's events even though their seq
+        // numbers overlap (both run 0..4).
+        let tail = store.read_history_from(&a, 1).expect("a tail");
+        assert_eq!(tail.len(), 2);
+        for (_seq, event) in tail {
+            match event {
+                WorkflowEvent::WorkflowCompleted { result } => {
+                    assert!(result.as_i64().unwrap() < 100, "leaked b's event: {result}");
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn sequence_continues_after_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
         let id = ExecutionId::new();
