@@ -52,7 +52,12 @@ fn enqueue(store: &Store, exec: ExecutionId) -> Uuid {
 /// Drives a GET against the router and returns the response.
 async fn get(app: &axum::Router, uri: &str) -> axum::response::Response {
     app.clone()
-        .oneshot(Request::builder().uri(uri).body(Body::empty()).expect("request"))
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .body(Body::empty())
+                .expect("request"),
+        )
         .await
         .expect("response")
 }
@@ -126,14 +131,12 @@ async fn completing_a_leased_task_marks_it_done_and_notifies() {
     // The history carries the lease and the completion, and all queue
     // bookkeeping (entry, index, lease) is cleared.
     let history = store.read_history(&exec).expect("history");
-    assert!(history.iter().any(|(_, e)| matches!(
-        e,
-        gearwork_storage::WorkflowEvent::ActivityLeased { .. }
-    )));
-    assert!(history.iter().any(|(_, e)| matches!(
-        e,
-        gearwork_storage::WorkflowEvent::ActivityCompleted { .. }
-    )));
+    assert!(history
+        .iter()
+        .any(|(_, e)| matches!(e, gearwork_storage::WorkflowEvent::ActivityLeased { .. })));
+    assert!(history
+        .iter()
+        .any(|(_, e)| matches!(e, gearwork_storage::WorkflowEvent::ActivityCompleted { .. })));
     assert!(store.task_execution(aid).expect("lookup").is_none());
     assert!(store.get_lease(aid).expect("lease").is_none());
 
@@ -207,14 +210,26 @@ async fn heartbeat_extends_a_current_lease() {
 
     let resp = get(&app, "/queues/default/poll").await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let before = store.get_lease(aid).expect("get").expect("lease").expires_at;
+    let before = store
+        .get_lease(aid)
+        .expect("get")
+        .expect("lease")
+        .expires_at;
 
     // A heartbeat pushes the deadline forward from now.
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let resp = post_json(&app, &format!("/activities/{aid}/heartbeat"), serde_json::json!({}))
-        .await;
+    let resp = post_json(
+        &app,
+        &format!("/activities/{aid}/heartbeat"),
+        serde_json::json!({}),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let after = store.get_lease(aid).expect("get").expect("lease").expires_at;
+    let after = store
+        .get_lease(aid)
+        .expect("get")
+        .expect("lease")
+        .expires_at;
     assert!(after > before, "heartbeat must extend the lease");
 }
 
@@ -245,8 +260,12 @@ async fn heartbeat_without_a_lease_is_404_and_after_expiry_409() {
             },
         )
         .expect("put");
-    let resp = post_json(&app, &format!("/activities/{aid}/heartbeat"), serde_json::json!({}))
-        .await;
+    let resp = post_json(
+        &app,
+        &format!("/activities/{aid}/heartbeat"),
+        serde_json::json!({}),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::CONFLICT);
 }
 
@@ -286,11 +305,18 @@ async fn cancel_queues_the_request_and_workers_learn_via_heartbeat() {
     let _ = rx.try_recv(); // drain the lease event
 
     // Cancel: accepted and queued for the engine loop.
-    let resp = post_json(&app, &format!("/executions/{exec}/cancel"), serde_json::json!({"reason": "wrong args"}))
-        .await;
+    let resp = post_json(
+        &app,
+        &format!("/executions/{exec}/cancel"),
+        serde_json::json!({"reason": "wrong args"}),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     match rx.try_recv().expect("an engine event") {
-        EngineEvent::CancelWorkflow { execution_id, reason } => {
+        EngineEvent::CancelWorkflow {
+            execution_id,
+            reason,
+        } => {
             assert_eq!(execution_id, exec);
             assert_eq!(reason.as_deref(), Some("wrong args"));
         }
@@ -303,8 +329,12 @@ async fn cancel_queues_the_request_and_workers_learn_via_heartbeat() {
     store.put_execution(&exec_state).expect("put");
 
     // The worker's heartbeat now says cancelled, and its result is rejected.
-    let resp = post_json(&app, &format!("/activities/{aid}/heartbeat"), serde_json::json!({}))
-        .await;
+    let resp = post_json(
+        &app,
+        &format!("/activities/{aid}/heartbeat"),
+        serde_json::json!({}),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = to_bytes(resp.into_body(), 64 * 1024).await.expect("body");
     let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
@@ -319,8 +349,12 @@ async fn cancel_queues_the_request_and_workers_learn_via_heartbeat() {
     assert_eq!(resp.status(), StatusCode::CONFLICT);
 
     // Cancelling an already-cancelled execution is an idempotent 200.
-    let resp = post_json(&app, &format!("/executions/{exec}/cancel"), serde_json::json!({}))
-        .await;
+    let resp = post_json(
+        &app,
+        &format!("/executions/{exec}/cancel"),
+        serde_json::json!({}),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
@@ -375,7 +409,11 @@ async fn listing_filters_and_paginates_executions() {
     assert_eq!(page1["executions"].as_array().expect("array").len(), 1);
     let cursor = page1["next_cursor"].as_str().expect("a cursor");
 
-    let resp = get(&app, &format!("/executions?workflow=etl&limit=1&cursor={cursor}")).await;
+    let resp = get(
+        &app,
+        &format!("/executions?workflow=etl&limit=1&cursor={cursor}"),
+    )
+    .await;
     let bytes = to_bytes(resp.into_body(), 64 * 1024).await.expect("body");
     let page2: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(page2["executions"].as_array().expect("array").len(), 1);
@@ -393,14 +431,17 @@ async fn listing_filters_and_paginates_executions() {
 async fn cancelling_a_finished_execution_is_409() {
     let (_dir, store, _rx, state) = setup();
     let exec = ExecutionId::new();
-    let mut exec_state =
-        gearwork_storage::ExecutionState::new(exec, "w", chrono::Utc::now());
+    let mut exec_state = gearwork_storage::ExecutionState::new(exec, "w", chrono::Utc::now());
     exec_state.status = gearwork_storage::ExecutionStatus::Completed;
     store.put_execution(&exec_state).expect("put");
     let app = gearwork_api::router(state, None);
 
-    let resp = post_json(&app, &format!("/executions/{exec}/cancel"), serde_json::json!({}))
-        .await;
+    let resp = post_json(
+        &app,
+        &format!("/executions/{exec}/cancel"),
+        serde_json::json!({}),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::CONFLICT);
 }
 
@@ -409,8 +450,7 @@ async fn poll_skips_tasks_of_finished_executions() {
     let (_dir, store, _rx, state) = setup();
     // An execution that already completed, with a stale task still queued.
     let exec = ExecutionId::new();
-    let mut exec_state =
-        gearwork_storage::ExecutionState::new(exec, "w", chrono::Utc::now());
+    let mut exec_state = gearwork_storage::ExecutionState::new(exec, "w", chrono::Utc::now());
     exec_state.status = gearwork_storage::ExecutionStatus::Completed;
     store.put_execution(&exec_state).expect("put");
     let aid = enqueue(&store, exec);
@@ -463,7 +503,10 @@ async fn healthz_and_metrics_endpoints_respond() {
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.expect("body");
     let text = String::from_utf8(bytes.to_vec()).expect("utf8");
-    assert!(text.contains("gearwork_executions"), "status gauges present");
+    assert!(
+        text.contains("gearwork_executions"),
+        "status gauges present"
+    );
     assert!(
         text.contains("gearwork_engine_channel_queued"),
         "channel gauge present"
@@ -527,10 +570,10 @@ async fn peek_and_requeue_dlq_tasks() {
     // Enqueue two tasks on the DLQ.
     let aid1 = Uuid::new_v4();
     let aid2 = Uuid::new_v4();
-    let payload1 = serde_json::to_vec(&serde_json::json!({"task_id": aid1.to_string()}))
-        .expect("serialize");
-    let payload2 = serde_json::to_vec(&serde_json::json!({"task_id": aid2.to_string()}))
-        .expect("serialize");
+    let payload1 =
+        serde_json::to_vec(&serde_json::json!({"task_id": aid1.to_string()})).expect("serialize");
+    let payload2 =
+        serde_json::to_vec(&serde_json::json!({"task_id": aid2.to_string()})).expect("serialize");
     store
         .enqueue_task(
             QueuedTask {
@@ -576,7 +619,10 @@ async fn peek_and_requeue_dlq_tasks() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     // The task is now on "work" — verify by dequeuing it from there.
-    let dequeued = store.dequeue_task("work").expect("deq").expect("a task on work");
+    let dequeued = store
+        .dequeue_task("work")
+        .expect("deq")
+        .expect("a task on work");
     assert_eq!(dequeued.activity_id, aid1);
     // And it is no longer on "gw-errors".
     let remaining_dlq = store.peek_queue_page("gw-errors", None, 10).expect("peek");
@@ -648,11 +694,7 @@ async fn wait_times_out_and_returns_202_for_suspended_execution() {
     let app = gearwork_api::router(state, None);
 
     // A suspended execution: should time out and return 202.
-    let resp = get(
-        &app,
-        &format!("/executions/{exec}/wait?timeout_seconds=1"),
-    )
-    .await;
+    let resp = get(&app, &format!("/executions/{exec}/wait?timeout_seconds=1")).await;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let bytes = to_bytes(resp.into_body(), 64 * 1024).await.expect("body");
     let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
@@ -694,8 +736,12 @@ async fn save_and_retrieve_named_results() {
     // Write two results directly through the store (as the engine would).
     let payload_a = serde_json::to_vec(&serde_json::json!({"score": 42})).expect("ser");
     let payload_b = serde_json::to_vec(&serde_json::json!("done")).expect("ser");
-    store.put_result(&exec, "report", &payload_a).expect("put_a");
-    store.put_result(&exec, "summary", &payload_b).expect("put_b");
+    store
+        .put_result(&exec, "report", &payload_a)
+        .expect("put_a");
+    store
+        .put_result(&exec, "summary", &payload_b)
+        .expect("put_b");
 
     let app = gearwork_api::router(state, None);
 
@@ -706,7 +752,10 @@ async fn save_and_retrieve_named_results() {
     let list: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
     let results = list["results"].as_array().expect("array");
     assert_eq!(results.len(), 2);
-    let keys: Vec<&str> = results.iter().map(|r| r["key"].as_str().expect("key")).collect();
+    let keys: Vec<&str> = results
+        .iter()
+        .map(|r| r["key"].as_str().expect("key"))
+        .collect();
     assert!(keys.contains(&"report"));
     assert!(keys.contains(&"summary"));
 

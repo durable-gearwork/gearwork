@@ -45,7 +45,9 @@ fn start(store: &Store, source: &str) -> ExecutionId {
 async fn pure_workflow_reduces_in_one_pass() {
     let (_dir, store) = temp_store();
     let id = start(&store, "(let [x (+ 1 2)] x)");
-    let outcome = residualize(&store, &id, &default_config, &no_defs()).await.expect("residualize");
+    let outcome = residualize(&store, &id, &default_config, &no_defs())
+        .await
+        .expect("residualize");
     match outcome {
         ResidualizeOutcome::Completed { result } => {
             assert_eq!(result, serde_json::json!(3));
@@ -58,7 +60,9 @@ async fn pure_workflow_reduces_in_one_pass() {
 async fn single_activity_suspends_with_one_task() {
     let (_dir, store) = temp_store();
     let id = start(&store, r#"(run-activity :name "Foo" :args {})"#);
-    let outcome = residualize(&store, &id, &default_config, &no_defs()).await.expect("residualize");
+    let outcome = residualize(&store, &id, &default_config, &no_defs())
+        .await
+        .expect("residualize");
     match outcome {
         ResidualizeOutcome::Suspended { tasks, .. } => {
             assert_eq!(tasks.len(), 1);
@@ -75,7 +79,9 @@ async fn if_dispatches_only_the_live_branch() {
         &store,
         r#"(if true (run-activity :name "A") (run-activity :name "B"))"#,
     );
-    let outcome = residualize(&store, &id, &default_config, &no_defs()).await.expect("residualize");
+    let outcome = residualize(&store, &id, &default_config, &no_defs())
+        .await
+        .expect("residualize");
     match outcome {
         ResidualizeOutcome::Suspended { tasks, .. } => {
             assert_eq!(tasks.len(), 1);
@@ -90,7 +96,9 @@ async fn second_pass_with_injected_result_completes() {
     let (_dir, store) = temp_store();
     let id = start(&store, r#"(run-activity :name "Foo" :args {})"#);
     // First pass: suspend and learn the activity id.
-    let outcome = residualize(&store, &id, &default_config, &no_defs()).await.expect("pass 1");
+    let outcome = residualize(&store, &id, &default_config, &no_defs())
+        .await
+        .expect("pass 1");
     let task = match outcome {
         ResidualizeOutcome::Suspended { tasks, .. } => tasks.into_iter().next().expect("a task"),
         other => panic!("expected Suspended, got {other:?}"),
@@ -106,7 +114,9 @@ async fn second_pass_with_injected_result_completes() {
         )
         .expect("complete");
     // Second pass: the injected result reduces the workflow.
-    let outcome = residualize(&store, &id, &default_config, &no_defs()).await.expect("pass 2");
+    let outcome = residualize(&store, &id, &default_config, &no_defs())
+        .await
+        .expect("pass 2");
     match outcome {
         ResidualizeOutcome::Completed { result } => {
             assert_eq!(result, serde_json::json!(42));
@@ -120,7 +130,9 @@ use gearwork_storage::ActivityError as StorageActivityError;
 /// Suspends a single-activity workflow and returns its activity id.
 async fn suspend_one(store: &Store, source: &str) -> (ExecutionId, uuid::Uuid) {
     let id = start(store, source);
-    let outcome = residualize(store, &id, &default_config, &no_defs()).await.expect("pass 1");
+    let outcome = residualize(store, &id, &default_config, &no_defs())
+        .await
+        .expect("pass 1");
     let aid = match outcome {
         ResidualizeOutcome::Suspended { tasks, .. } => {
             tasks.into_iter().next().expect("a task").activity_id
@@ -145,7 +157,9 @@ async fn retryable_failure_schedules_a_retry() {
             },
         )
         .expect("fail");
-    let outcome = residualize(&store, &id, &default_config, &no_defs()).await.expect("pass 2");
+    let outcome = residualize(&store, &id, &default_config, &no_defs())
+        .await
+        .expect("pass 2");
     match outcome {
         ResidualizeOutcome::Suspended { retries, .. } => {
             assert_eq!(retries.len(), 1);
@@ -254,7 +268,8 @@ async fn form_retry_policy_overrides_the_definition_default() {
 async fn non_retryable_failure_injects_error_literal() {
     let (_dir, store) = temp_store();
     // The workflow extracts :error from the activity result.
-    let src = r#"(get (run-activity :name "Bad" :retry-policy {:non-retryable ["bad-request"]}) :error)"#;
+    let src =
+        r#"(get (run-activity :name "Bad" :retry-policy {:non-retryable ["bad-request"]}) :error)"#;
     let (id, aid) = suspend_one(&store, src).await;
     store
         .append_event(
@@ -266,7 +281,9 @@ async fn non_retryable_failure_injects_error_literal() {
         )
         .expect("fail");
     // No retry is scheduled; the error literal reduces the workflow.
-    let outcome = residualize(&store, &id, &default_config, &no_defs()).await.expect("pass 2");
+    let outcome = residualize(&store, &id, &default_config, &no_defs())
+        .await
+        .expect("pass 2");
     match outcome {
         ResidualizeOutcome::Completed { result } => {
             // (get error-literal :error) → true
@@ -295,7 +312,9 @@ async fn exhausted_retries_fail_permanently_with_error_literal() {
             )
             .expect("fail");
     }
-    let outcome = residualize(&store, &id, &default_config, &no_defs()).await.expect("final pass");
+    let outcome = residualize(&store, &id, &default_config, &no_defs())
+        .await
+        .expect("final pass");
     match outcome {
         ResidualizeOutcome::Completed { result } => {
             assert_eq!(result, serde_json::json!("timeout"));
@@ -373,7 +392,10 @@ async fn reused_digest_does_not_reschedule() {
         .expect("pass 2");
     match second {
         ResidualizeOutcome::Suspended { tasks, .. } => {
-            assert!(tasks.is_empty(), "must not re-dispatch a scheduled activity");
+            assert!(
+                tasks.is_empty(),
+                "must not re-dispatch a scheduled activity"
+            );
         }
         other => panic!("expected Suspended, got {other:?}"),
     }

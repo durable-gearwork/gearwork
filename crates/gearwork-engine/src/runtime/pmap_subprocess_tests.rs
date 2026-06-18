@@ -24,7 +24,6 @@
 ///   8.  Larger fan-out (12 subprocess items) all complete.
 ///   9.  Non-retryable error type fails a subprocess immediately (one attempt).
 ///   10. Each pmap subprocess item retries independently (counts don't bleed).
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -52,7 +51,7 @@ struct Harness {
     _store_dir: tempfile::TempDir,
     work_dir: tempfile::TempDir,
     rt: WorkflowRuntime,
-    _rx: Receiver<EngineEvent>,
+    rx: Receiver<EngineEvent>,
 }
 
 /// Builds a defined subprocess activity that runs `sh -c <script>`.
@@ -60,7 +59,11 @@ struct Harness {
 /// The contract matches the real project: the child reads its JSON args on
 /// stdin and writes a JSON result on stdout. `policy` is the definition-level
 /// retry policy (what the field hit through `gearwork.toml`).
-fn sh_activity(script: &str, policy: Option<RetryPolicy>, timeout: Option<u64>) -> ActivityDefinition {
+fn sh_activity(
+    script: &str,
+    policy: Option<RetryPolicy>,
+    timeout: Option<u64>,
+) -> ActivityDefinition {
     ActivityDefinition {
         spec: ActivitySpec::Subprocess {
             cmd: "sh".into(),
@@ -133,37 +136,11 @@ fn harness(defs: Vec<(&str, ActivityDefinition)>) -> Harness {
         _store_dir: store_dir,
         work_dir,
         rt,
-        _rx: rx,
+        rx,
     }
 }
 
-/// Polls timers until the execution reaches a terminal status, with a generous
-/// bound. A hung workflow (the original bug) blows the deadline instead of
-/// looping forever.
-async fn wait_for_terminal(rt: &WorkflowRuntime, id: &gearwork_storage::ExecutionId) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        rt.process_timers().await.expect("process timers");
-        let state = rt.store().require_execution(id).expect("state");
-        if matches!(
-            state.status,
-            ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
-        ) {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "execution did not reach terminal status within 15 s — likely the \
-             retry cap is not being honored and the workflow is hanging"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-}
-
-fn completed_result(
-    rt: &WorkflowRuntime,
-    id: &gearwork_storage::ExecutionId,
-) -> serde_json::Value {
+fn completed_result(rt: &WorkflowRuntime, id: &gearwork_storage::ExecutionId) -> serde_json::Value {
     let history = rt.store().read_history(id).expect("history");
     history
         .iter()
@@ -205,7 +182,7 @@ async fn subprocess_pmap_happy_path_activity_pmap_merge() {
     // `echo-idx` reads {"idx":N} on stdin and echoes {"result": ...}. We don't
     // parse N out in sh; a constant body is enough to prove the pipe + JSON
     // contract works through pmap.
-    let h = harness(vec![(
+    let mut h = harness(vec![(
         "echo-idx",
         sh_activity(r#"cat >/dev/null; echo '{"ok":true}'"#, None, Some(30)),
     )]);
@@ -213,9 +190,12 @@ async fn subprocess_pmap_happy_path_activity_pmap_merge() {
                        partials (pmap "echo-idx" items)
                        merged   (run-activity :name "merge" :args {:items partials})]
                    merged)"#;
-    let id = h.rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id =
+        h.rt.start_workflow("w".into(), src.into())
+            .await
+            .expect("start");
     h.rt.advance(id).await.expect("advance");
-    wait_for_terminal(&h.rt, &id).await;
+    h.rt.drive_to_terminal(&mut h.rx, &id).await;
 
     let state = h.rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -234,7 +214,7 @@ async fn subprocess_pmap_happy_path_activity_pmap_merge() {
 
 #[tokio::test]
 async fn failing_subprocess_stops_at_max_attempts() {
-    let h = harness(vec![(
+    let mut h = harness(vec![(
         "always-fail",
         sh_activity(r#"echo "boom" >&2; exit 1"#, None, Some(30)),
     )]);
@@ -245,9 +225,12 @@ async fn failing_subprocess_stops_at_max_attempts() {
                                                       :initial-interval 0.01
                                                       :backoff-coefficient 1.0})]
                    (get r :error))"#;
-    let id = h.rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id =
+        h.rt.start_workflow("w".into(), src.into())
+            .await
+            .expect("start");
     h.rt.advance(id).await.expect("advance");
-    wait_for_terminal(&h.rt, &id).await;
+    h.rt.drive_to_terminal(&mut h.rx, &id).await;
 
     let state = h.rt.store().require_execution(&id).expect("state");
     assert_eq!(
@@ -273,9 +256,13 @@ async fn failing_subprocess_stops_at_max_attempts() {
 
 #[tokio::test]
 async fn pmap_all_subprocesses_fail_each_honors_cap() {
-    let h = harness(vec![(
+    let mut h = harness(vec![(
         "llm-direct",
-        sh_activity(r#"echo "403 PERMISSION_DENIED" >&2; exit 1"#, None, Some(30)),
+        sh_activity(
+            r#"echo "403 PERMISSION_DENIED" >&2; exit 1"#,
+            None,
+            Some(30),
+        ),
     )]);
     let src = r#"(let [items    (run-activity :name "build" :args {:count 3})
                        partials (pmap "llm-direct" items
@@ -284,9 +271,12 @@ async fn pmap_all_subprocesses_fail_each_honors_cap() {
                                                      :backoff-coefficient 1.0})]
                    {:count (count partials)
                     :first-error (get (nth partials 0) :error)})"#;
-    let id = h.rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id =
+        h.rt.start_workflow("w".into(), src.into())
+            .await
+            .expect("start");
     h.rt.advance(id).await.expect("advance");
-    wait_for_terminal(&h.rt, &id).await;
+    h.rt.drive_to_terminal(&mut h.rx, &id).await;
 
     let state = h.rt.store().require_execution(&id).expect("state");
     assert_eq!(
@@ -313,7 +303,7 @@ async fn pmap_all_subprocesses_fail_each_honors_cap() {
 
 #[tokio::test]
 async fn failing_subprocess_without_policy_uses_finite_default_cap() {
-    let h = harness(vec![(
+    let mut h = harness(vec![(
         "no-policy-fail",
         // Tiny sleep keeps the math honest but fast; default backoff would be
         // slow, so give the activity its own fast definition policy of 10.
@@ -321,9 +311,12 @@ async fn failing_subprocess_without_policy_uses_finite_default_cap() {
     )]);
     let src = r#"(let [r (run-activity :name "no-policy-fail" :args {})]
                    (get r :error))"#;
-    let id = h.rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id =
+        h.rt.start_workflow("w".into(), src.into())
+            .await
+            .expect("start");
     h.rt.advance(id).await.expect("advance");
-    wait_for_terminal(&h.rt, &id).await;
+    h.rt.drive_to_terminal(&mut h.rx, &id).await;
 
     let state = h.rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -339,8 +332,11 @@ async fn failing_subprocess_without_policy_uses_finite_default_cap() {
 
 #[tokio::test]
 async fn pmap_partial_subprocess_failure_some_succeed_some_exhaust() {
-    let h = harness(vec![
-        ("ok-proc", sh_activity(r#"cat >/dev/null; echo '{"v":1}'"#, None, Some(30))),
+    let mut h = harness(vec![
+        (
+            "ok-proc",
+            sh_activity(r#"cat >/dev/null; echo '{"v":1}'"#, None, Some(30)),
+        ),
         ("bad-proc", sh_activity(r#"exit 1"#, None, Some(30))),
     ]);
     let src = r#"(let [good (pmap "ok-proc" [{:a 1} {:a 2}])
@@ -350,9 +346,12 @@ async fn pmap_partial_subprocess_failure_some_succeed_some_exhaust() {
                                                  :backoff-coefficient 1.0})]
                    {:good-count (count good)
                     :bad-error (get (nth bad 0) :error)})"#;
-    let id = h.rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id =
+        h.rt.start_workflow("w".into(), src.into())
+            .await
+            .expect("start");
     h.rt.advance(id).await.expect("advance");
-    wait_for_terminal(&h.rt, &id).await;
+    h.rt.drive_to_terminal(&mut h.rx, &id).await;
 
     let state = h.rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -384,30 +383,43 @@ echo '{{"recovered":true}}'"#,
     // Register the flaky activity now that we know the counter path.
     let mut registry = ActivityRegistry::new();
     registry
-        .insert("flaky", sh_activity(&script, Some(fast_policy(5)), Some(30)))
+        .insert(
+            "flaky",
+            sh_activity(&script, Some(fast_policy(5)), Some(30)),
+        )
         .expect("insert");
     let store = h.rt.store().clone();
     let mut dispatcher = ActivityDispatcher::new(store.clone());
     dispatcher.register_builtin("build", |args| {
-        let count = args.get("count").and_then(|v| v.as_f64()).map(|f| f as u64).unwrap_or(1);
+        let count = args
+            .get("count")
+            .and_then(|v| v.as_f64())
+            .map(|f| f as u64)
+            .unwrap_or(1);
         Ok(serde_json::Value::Array(
             (0..count).map(|i| serde_json::json!({"idx": i})).collect(),
         ))
     });
     let dispatcher = dispatcher.with_registry(registry);
-    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let wheel = Arc::new(Mutex::new(TimerWheel::new(Utc::now())));
     let config: ConfigFactory = Arc::new(EvalConfig::new);
     let rt = WorkflowRuntime::new(store, Arc::new(dispatcher), wheel, config, tx);
 
     let src = r#"(pmap "flaky" [{:x 1}])"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
-    wait_for_terminal(&rt, &id).await;
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    let arr = completed_result(&rt, &id).as_array().expect("array").clone();
+    let arr = completed_result(&rt, &id)
+        .as_array()
+        .expect("array")
+        .clone();
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0], serde_json::json!({"recovered": true}));
     // Exactly two failures before recovery.
@@ -423,38 +435,53 @@ echo '{{"recovered":true}}'"#,
 
 #[tokio::test]
 async fn subprocess_pmap_feeds_downstream_subprocess() {
-    let h = harness(vec![
-        ("unit", sh_activity(r#"cat >/dev/null; echo '{"u":1}'"#, None, Some(30))),
+    let mut h = harness(vec![
+        (
+            "unit",
+            sh_activity(r#"cat >/dev/null; echo '{"u":1}'"#, None, Some(30)),
+        ),
         // `reduce` echoes back a fixed shape; it just has to succeed on real stdin.
-        ("reduce", sh_activity(r#"cat >/dev/null; echo '{"reduced":true}'"#, None, Some(30))),
+        (
+            "reduce",
+            sh_activity(r#"cat >/dev/null; echo '{"reduced":true}'"#, None, Some(30)),
+        ),
     ]);
     let src = r#"(let [items   (run-activity :name "build" :args {:count 4})
                        parts   (pmap "unit" items)
                        reduced (run-activity :name "reduce" :args {:items parts})]
                    reduced)"#;
-    let id = h.rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id =
+        h.rt.start_workflow("w".into(), src.into())
+            .await
+            .expect("start");
     h.rt.advance(id).await.expect("advance");
-    wait_for_terminal(&h.rt, &id).await;
+    h.rt.drive_to_terminal(&mut h.rx, &id).await;
 
     let state = h.rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    assert_eq!(completed_result(&h.rt, &id), serde_json::json!({"reduced": true}));
+    assert_eq!(
+        completed_result(&h.rt, &id),
+        serde_json::json!({"reduced": true})
+    );
 }
 
 // ── 8. larger fan-out ──────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn pmap_larger_subprocess_fanout_all_complete() {
-    let h = harness(vec![(
+    let mut h = harness(vec![(
         "unit",
         sh_activity(r#"cat >/dev/null; echo '{"u":1}'"#, None, Some(30)),
     )]);
     let src = r#"(let [items (run-activity :name "build" :args {:count 12})
                        parts (pmap "unit" items)]
                    (count parts))"#;
-    let id = h.rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id =
+        h.rt.start_workflow("w".into(), src.into())
+            .await
+            .expect("start");
     h.rt.advance(id).await.expect("advance");
-    wait_for_terminal(&h.rt, &id).await;
+    h.rt.drive_to_terminal(&mut h.rx, &id).await;
 
     let state = h.rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -467,7 +494,7 @@ async fn pmap_larger_subprocess_fanout_all_complete() {
 
 #[tokio::test]
 async fn non_retryable_subprocess_error_fails_after_one_attempt() {
-    let h = harness(vec![(
+    let mut h = harness(vec![(
         "reject",
         sh_activity(r#"echo "nope" >&2; exit 1"#, None, Some(30)),
     )]);
@@ -478,13 +505,19 @@ async fn non_retryable_subprocess_error_fails_after_one_attempt() {
                                        :retry-policy {:max-attempts 5
                                                       :non-retryable ["nonzero-exit"]})]
                    (get r :error-type))"#;
-    let id = h.rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id =
+        h.rt.start_workflow("w".into(), src.into())
+            .await
+            .expect("start");
     h.rt.advance(id).await.expect("advance");
-    wait_for_terminal(&h.rt, &id).await;
+    h.rt.drive_to_terminal(&mut h.rx, &id).await;
 
     let state = h.rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    assert_eq!(completed_result(&h.rt, &id), serde_json::json!("nonzero-exit"));
+    assert_eq!(
+        completed_result(&h.rt, &id),
+        serde_json::json!("nonzero-exit")
+    );
     assert_eq!(
         count_failures(&h.rt, &id),
         1,
@@ -501,8 +534,11 @@ async fn non_retryable_subprocess_error_fails_after_one_attempt() {
 
 #[tokio::test]
 async fn pmap_subprocess_retry_counts_are_per_item() {
-    let h = harness(vec![
-        ("good", sh_activity(r#"cat >/dev/null; echo '{"g":1}'"#, None, Some(30))),
+    let mut h = harness(vec![
+        (
+            "good",
+            sh_activity(r#"cat >/dev/null; echo '{"g":1}'"#, None, Some(30)),
+        ),
         ("bad", sh_activity(r#"exit 1"#, None, Some(30))),
     ]);
     let src = r#"(let [g (pmap "good" [{:a 1}])
@@ -511,9 +547,12 @@ async fn pmap_subprocess_retry_counts_are_per_item() {
                                              :initial-interval 0.01
                                              :backoff-coefficient 1.0})]
                    {:g (count g) :b-err (get (nth b 0) :error)})"#;
-    let id = h.rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id =
+        h.rt.start_workflow("w".into(), src.into())
+            .await
+            .expect("start");
     h.rt.advance(id).await.expect("advance");
-    wait_for_terminal(&h.rt, &id).await;
+    h.rt.drive_to_terminal(&mut h.rx, &id).await;
 
     let state = h.rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);

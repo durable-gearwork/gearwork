@@ -36,6 +36,10 @@ pub enum StorageError {
     /// consumed).
     #[error("task not found: {0}")]
     TaskNotFound(uuid::Uuid),
+
+    /// A pagination cursor could not be decoded.
+    #[error("invalid cursor: {0}")]
+    InvalidCursor(String),
 }
 
 // Copyright (c) 2026 Durable Programming, LLC. All rights reserved.

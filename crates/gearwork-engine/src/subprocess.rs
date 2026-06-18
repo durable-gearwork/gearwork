@@ -140,7 +140,11 @@ impl SubprocessExecutor {
         log_stdout: bool,
         log_stderr: bool,
     ) -> Result<serde_json::Value, ActivityError> {
-        let inner = task.args.get("args").cloned().unwrap_or(serde_json::json!({}));
+        let inner = task
+            .args
+            .get("args")
+            .cloned()
+            .unwrap_or(serde_json::json!({}));
         let input = serde_json::to_vec(&inner)
             .map_err(|e| ActivityError::new("bad-args", format!("serialize args: {e}")))?;
         run_command(
@@ -274,10 +278,7 @@ async fn run_command(
                             }
                         }
                         Err(e) => {
-                            return Err(ActivityError::new(
-                                "io",
-                                format!("read stdout: {e}"),
-                            ))
+                            return Err(ActivityError::new("io", format!("read stdout: {e}")))
                         }
                     }
                 }
@@ -305,10 +306,7 @@ async fn run_command(
                             }
                         }
                         Err(e) => {
-                            return Err(ActivityError::new(
-                                "io",
-                                format!("read stderr: {e}"),
-                            ))
+                            return Err(ActivityError::new("io", format!("read stderr: {e}")))
                         }
                     }
                 }
@@ -328,7 +326,8 @@ async fn run_command(
                     return;
                 }
                 let logger = logger.expect("guarded by the is_none() check above");
-                let mut interval = tokio::time::interval(Duration::from_millis(LOG_FLUSH_INTERVAL_MS));
+                let mut interval =
+                    tokio::time::interval(Duration::from_millis(LOG_FLUSH_INTERVAL_MS));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 // First tick fires immediately; skip it so we don't POST an
                 // empty body before the process has written anything.
@@ -397,7 +396,10 @@ async fn run_command(
     };
 
     if !status.success() {
-        let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into());
+        let code = status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".into());
         let stderr_text = String::from_utf8_lossy(&stderr);
         return Err(ActivityError::new(
             "nonzero-exit",
@@ -424,6 +426,7 @@ mod tests {
     fn subprocess_task(args: serde_json::Value, timeout: Option<u64>) -> ActivityTask {
         ActivityTask {
             activity_id: Uuid::new_v4(),
+            parent_id: None,
             execution_id: ExecutionId::new(),
             kind: ActivityKind::Subprocess,
             name: "sh".to_string(),
@@ -446,7 +449,10 @@ mod tests {
             serde_json::json!({"args": {"cmd": "sh", "args": ["-c", "echo '{\"ok\":true}'"]}}),
             None,
         );
-        let out = SubprocessExecutor::new().execute(&task).await.expect("execute");
+        let out = SubprocessExecutor::new()
+            .execute(&task)
+            .await
+            .expect("execute");
         assert_eq!(out, serde_json::json!({"ok": true}));
     }
 
@@ -456,7 +462,10 @@ mod tests {
             serde_json::json!({"args": {"cmd": "sh", "args": ["-c", "echo oops >&2; exit 3"]}}),
             None,
         );
-        let err = SubprocessExecutor::new().execute(&task).await.expect_err("should fail");
+        let err = SubprocessExecutor::new()
+            .execute(&task)
+            .await
+            .expect_err("should fail");
         assert_eq!(err.error_type, "nonzero-exit");
         assert!(err.message.contains("oops"));
     }
@@ -475,7 +484,10 @@ mod tests {
     #[tokio::test]
     async fn defined_subprocess_sees_its_environment() {
         let env = HashMap::from([("GW_GREETING".to_string(), "hello".to_string())]);
-        let args = vec!["-c".to_string(), r#"printf '{"v": "%s"}' "$GW_GREETING""#.to_string()];
+        let args = vec![
+            "-c".to_string(),
+            r#"printf '{"v": "%s"}' "$GW_GREETING""#.to_string(),
+        ];
         let task = subprocess_task(serde_json::json!({"args": {}}), None);
         let out = SubprocessExecutor::new()
             .execute_defined("sh", &args, &env, &task, false, false)
@@ -490,7 +502,10 @@ mod tests {
             serde_json::json!({"args": {"cmd": "sh", "args": ["-c", "sleep 5"]}}),
             Some(1),
         );
-        let err = SubprocessExecutor::new().execute(&task).await.expect_err("should time out");
+        let err = SubprocessExecutor::new()
+            .execute(&task)
+            .await
+            .expect_err("should time out");
         assert_eq!(err.error_type, "timeout");
     }
 }

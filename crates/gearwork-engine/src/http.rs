@@ -51,8 +51,8 @@ impl HttpExecutor {
         headers: &HashMap<String, String>,
         task: &ActivityTask,
     ) -> Result<serde_json::Value, ActivityError> {
-        let method = reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
-            .map_err(|_| {
+        let method =
+            reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes()).map_err(|_| {
                 ActivityError::new("bad-definition", format!("invalid HTTP method `{method}`"))
             })?;
 
@@ -78,14 +78,21 @@ impl HttpExecutor {
 
         let response = request.send().await.map_err(|e| {
             ActivityError::new(
-                if e.is_timeout() { "timeout" } else { "http-request-failed" },
+                if e.is_timeout() {
+                    "timeout"
+                } else {
+                    "http-request-failed"
+                },
                 format!("{method} {url}: {e}"),
             )
         })?;
 
         let status = response.status();
         let text = response.text().await.map_err(|e| {
-            ActivityError::new("http-request-failed", format!("{method} {url}: read body: {e}"))
+            ActivityError::new(
+                "http-request-failed",
+                format!("{method} {url}: read body: {e}"),
+            )
         })?;
 
         if !status.is_success() {
@@ -143,6 +150,7 @@ mod tests {
     fn task(args: serde_json::Value) -> ActivityTask {
         ActivityTask {
             activity_id: Uuid::new_v4(),
+            parent_id: None,
             execution_id: ExecutionId::new(),
             kind: ActivityKind::Activity,
             name: "http-test".to_string(),
@@ -214,7 +222,12 @@ mod tests {
         let (addr, _captured) =
             one_shot_server("HTTP/1.1 400 Bad Request", "text/plain", "nope").await;
         let err = HttpExecutor::new()
-            .execute("GET", &format!("http://{addr}/"), &HashMap::new(), &task(serde_json::json!({})))
+            .execute(
+                "GET",
+                &format!("http://{addr}/"),
+                &HashMap::new(),
+                &task(serde_json::json!({})),
+            )
             .await
             .expect_err("400 should error");
         assert_eq!(err.error_type, "http-client-error");
@@ -223,7 +236,12 @@ mod tests {
         let (addr, _captured) =
             one_shot_server("HTTP/1.1 503 Service Unavailable", "text/plain", "later").await;
         let err = HttpExecutor::new()
-            .execute("GET", &format!("http://{addr}/"), &HashMap::new(), &task(serde_json::json!({})))
+            .execute(
+                "GET",
+                &format!("http://{addr}/"),
+                &HashMap::new(),
+                &task(serde_json::json!({})),
+            )
             .await
             .expect_err("503 should error");
         assert_eq!(err.error_type, "http-server-error");
@@ -231,8 +249,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_sends_args_as_json_body() {
-        let (addr, captured) =
-            one_shot_server("HTTP/1.1 200 OK", "text/plain", "created").await;
+        let (addr, captured) = one_shot_server("HTTP/1.1 200 OK", "text/plain", "created").await;
         let out = HttpExecutor::new()
             .execute(
                 "POST",

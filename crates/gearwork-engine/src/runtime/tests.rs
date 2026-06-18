@@ -30,7 +30,7 @@ fn runtime() -> (tempfile::TempDir, WorkflowRuntime, Receiver<EngineEvent>) {
 
 #[tokio::test]
 async fn advance_runs_a_builtin_workflow_to_completion() {
-    let (_dir, rt, _rx) = runtime();
+    let (_dir, rt, mut rx) = runtime();
     let id = rt
         .start_workflow(
             "w".into(),
@@ -39,6 +39,7 @@ async fn advance_runs_a_builtin_workflow_to_completion() {
         .await
         .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
 }
@@ -63,7 +64,7 @@ async fn failing_activity_retries_then_succeeds() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(Store::open(dir.path()).expect("open"));
-    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let mut dispatcher = ActivityDispatcher::new(store.clone());
     // Fail the first attempt, succeed thereafter.
     let calls = Arc::new(AtomicUsize::new(0));
@@ -71,38 +72,45 @@ async fn failing_activity_retries_then_succeeds() {
     dispatcher.register_builtin("flaky", move |_| {
         let n = calls_inner.fetch_add(1, Ordering::SeqCst);
         if n == 0 {
-            Err(crate::activity::ActivityError::new("timeout", "first attempt fails"))
+            Err(crate::activity::ActivityError::new(
+                "timeout",
+                "first attempt fails",
+            ))
         } else {
             Ok(serde_json::json!("ok"))
         }
     });
     let wheel = Arc::new(Mutex::new(TimerWheel::new(Utc::now())));
     let config: ConfigFactory = Arc::new(EvalConfig::new);
-    let rt = WorkflowRuntime::new(store.clone(), Arc::new(dispatcher), wheel.clone(), config, tx);
+    let rt = WorkflowRuntime::new(
+        store.clone(),
+        Arc::new(dispatcher),
+        wheel.clone(),
+        config,
+        tx,
+    );
 
     // A short retry interval so the test does not wait long.
-    let src = r#"(run-activity :name "flaky" :retry-policy {:initial-interval 0.05 :max-attempts 3})"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let src =
+        r#"(run-activity :name "flaky" :retry-policy {:initial-interval 0.05 :max-attempts 3})"#;
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
 
-    // The first attempt failed and scheduled a retry. Tick the wheel until
-    // the retry fires and the workflow completes (bounded wait).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        rt.process_timers().await.expect("timers");
-        let state = rt.store().require_execution(&id).expect("state");
-        if state.status == ExecutionStatus::Completed {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "retry never completed");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(calls.load(Ordering::SeqCst) >= 2, "activity should have re-run");
+    // The first attempt failed and scheduled a retry. Drain the channel and
+    // tick the wheel until the retry fires and the workflow completes.
+    rt.drive_to_terminal(&mut rx, &id).await;
+    assert!(
+        calls.load(Ordering::SeqCst) >= 2,
+        "activity should have re-run"
+    );
 }
 
 #[tokio::test]
 async fn unknown_activity_fails_without_retry_and_dead_letters() {
-    let (_dir, rt, _rx) = runtime();
+    let (_dir, rt, mut rx) = runtime();
     // No definition and no builtin named "nope": the activity fails
     // permanently (no retries, despite the default unlimited-attempt
     // policy) and the workflow receives the error literal.
@@ -111,6 +119,7 @@ async fn unknown_activity_fails_without_retry_and_dead_letters() {
         .await
         .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let history = rt.store().read_history(&id).expect("history");
     let result = history.iter().find_map(|(_, e)| match e {
@@ -133,11 +142,16 @@ async fn unknown_activity_fails_without_retry_and_dead_letters() {
 
 #[tokio::test]
 async fn sequential_activities_chain() {
-    let (_dir, rt, _rx) = runtime();
+    let (_dir, rt, mut rx) = runtime();
     // double(double(5).n) — feed the first result into the second.
-    let src = r#"(run-activity :name "double" :args {:n (run-activity :name "double" :args {:n 5})})"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let src =
+        r#"(run-activity :name "double" :args {:n (run-activity :name "double" :args {:n 5})})"#;
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
     let history = rt.store().read_history(&id).expect("history");
     let final_value = history.iter().find_map(|(_, e)| match e {
         WorkflowEvent::WorkflowCompleted { result } => Some(result.clone()),
@@ -181,19 +195,39 @@ fn queue_def() -> crate::definition::ActivityDefinition {
     }
 }
 
+/// Queue dispatch now happens in the task spawned off `advance`, so a task is
+/// not guaranteed to be on its queue the instant `advance` returns. Pump the
+/// engine (timers + drained wakes) until a task appears on `queue`, then return
+/// it. Panics after a bounded wait so a missing dispatch fails loudly.
+async fn drain_until_queued(rt: &WorkflowRuntime, queue: &str) -> gearwork_storage::DequeuedTask {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        rt.process_timers().await.expect("timers");
+        if let Some(task) = rt.store().dequeue_task(queue).expect("deq") {
+            return task;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no task appeared on queue {queue}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn expired_lease_reclaims_the_task_and_requeues_it() {
     let (_dir, rt, _rx) = queue_runtime(queue_def());
-    let src = r#"(run-activity :name "remote" :retry-policy {:initial-interval 0.01 :max-attempts 3})"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let src =
+        r#"(run-activity :name "remote" :retry-policy {:initial-interval 0.01 :max-attempts 3})"#;
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
 
     // A "worker" polls the task and is granted a lease that lapses at once.
-    let deq = rt
-        .store()
-        .dequeue_task("work")
-        .expect("deq")
-        .expect("a task");
+    // The queue dispatch runs in the spawned task, so pump until it appears.
+    let deq = drain_until_queued(&rt, "work").await;
     let aid = deq.activity_id;
     rt.store()
         .put_lease(
@@ -243,7 +277,10 @@ async fn exhausted_worker_lost_retries_dead_letter_the_task() {
     // the single retry; the second try's loss exhausts the policy. (Under the
     // documented contract `max-attempts 1` would mean no retry at all.)
     let src = r#"(get (run-activity :name "remote" :retry-policy {:initial-interval 0.01 :max-attempts 2}) :error-type)"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
 
     let mut last_aid = None;
@@ -271,9 +308,13 @@ async fn exhausted_worker_lost_retries_dead_letter_the_task() {
                 },
             )
             .expect("lease");
-        rt.arm_lease_timer(id, deq.activity_id, Utc::now() - chrono::Duration::seconds(1))
-            .await
-            .expect("arm");
+        rt.arm_lease_timer(
+            id,
+            deq.activity_id,
+            Utc::now() - chrono::Duration::seconds(1),
+        )
+        .await
+        .expect("arm");
     }
 
     // The workflow completed with the worker-lost error literal.
@@ -304,7 +345,10 @@ async fn schedule_timeout_fails_an_unpolled_task() {
     def.schedule_timeout_seconds = Some(0); // clamped to the next tick
     let (_dir, rt, _rx) = queue_runtime(def);
     let src = r#"(get (run-activity :name "remote") :error-type)"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
 
     // Nobody polls. Tick until the schedule timeout fires; it is
@@ -382,12 +426,9 @@ async fn cancelled_execution_ignores_late_timers_and_lease_expiries() {
         .expect("start");
     rt.advance(id).await.expect("advance");
 
-    // A worker leases the task, then the execution is cancelled.
-    let deq = rt
-        .store()
-        .dequeue_task("work")
-        .expect("deq")
-        .expect("a task");
+    // A worker leases the task, then the execution is cancelled. The queue
+    // dispatch runs in the spawned task, so pump until it appears.
+    let deq = drain_until_queued(&rt, "work").await;
     rt.store()
         .put_lease(
             deq.activity_id,
@@ -403,20 +444,27 @@ async fn cancelled_execution_ignores_late_timers_and_lease_expiries() {
 
     // The lease expiry fires: the task is cleared, but no worker-lost
     // failure is recorded and nothing is re-enqueued.
-    rt.arm_lease_timer(id, deq.activity_id, Utc::now() - chrono::Duration::seconds(1))
-        .await
-        .expect("arm");
-    assert!(rt.store().get_lease(deq.activity_id).expect("get").is_none());
+    rt.arm_lease_timer(
+        id,
+        deq.activity_id,
+        Utc::now() - chrono::Duration::seconds(1),
+    )
+    .await
+    .expect("arm");
+    assert!(rt
+        .store()
+        .get_lease(deq.activity_id)
+        .expect("get")
+        .is_none());
     assert!(rt
         .store()
         .task_execution(deq.activity_id)
         .expect("lookup")
         .is_none());
     let history = rt.store().read_history(&id).expect("history");
-    assert!(!history.iter().any(|(_, e)| matches!(
-        e,
-        WorkflowEvent::ActivityFailed { .. }
-    )));
+    assert!(!history
+        .iter()
+        .any(|(_, e)| matches!(e, WorkflowEvent::ActivityFailed { .. })));
     assert!(rt.store().dequeue_task("work").expect("deq").is_none());
 }
 
@@ -441,10 +489,7 @@ async fn deadline_fails_a_run_still_in_flight() {
         if state.status == ExecutionStatus::Failed {
             break;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "deadline never fired"
-        );
+        assert!(std::time::Instant::now() < deadline, "deadline never fired");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let history = rt.store().read_history(&id).expect("history");
@@ -456,7 +501,7 @@ async fn deadline_fails_a_run_still_in_flight() {
 
 #[tokio::test]
 async fn deadline_leaves_a_completed_run_alone() {
-    let (_dir, rt, _rx) = runtime();
+    let (_dir, rt, mut rx) = runtime();
     let id = rt
         .start_workflow_with_deadline(
             "w".into(),
@@ -466,6 +511,7 @@ async fn deadline_leaves_a_completed_run_alone() {
         .await
         .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
     assert_eq!(
         rt.store().require_execution(&id).expect("state").status,
         ExecutionStatus::Completed
@@ -484,14 +530,14 @@ async fn deadline_leaves_a_completed_run_alone() {
 async fn heartbeat_extension_rearms_instead_of_reclaiming() {
     let (_dir, rt, _rx) = queue_runtime(queue_def());
     let src = r#"(run-activity :name "remote")"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
 
-    let deq = rt
-        .store()
-        .dequeue_task("work")
-        .expect("deq")
-        .expect("a task");
+    // Queue dispatch runs in the spawned task; pump until it appears.
+    let deq = drain_until_queued(&rt, "work").await;
     let aid = deq.activity_id;
     // The lease record says "still alive for another minute" (a heartbeat
     // extended it after the original timer was armed).

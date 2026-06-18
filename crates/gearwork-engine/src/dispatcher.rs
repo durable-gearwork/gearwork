@@ -29,7 +29,7 @@ use crate::error::EngineError;
 use crate::executor::{ActivityExecutor, BuiltinExecutor};
 use crate::http::HttpExecutor;
 use crate::memo::MemoStore;
-use crate::rate_limit::{ConcurrencyGuard, ConcurrencyLimiter, RateLimiter};
+use crate::rate_limit::{ConcurrencyLimiter, RateLimiter};
 use crate::subprocess::{ActivityLogger, SubprocessExecutor};
 
 /// The dead-letter queue. A task whose name has no definition lands here, so an
@@ -196,6 +196,42 @@ impl ActivityDispatcher {
         &self.registry
     }
 
+    /// The concurrency limiter, if one is attached. The runtime acquires its
+    /// permits before spawning a dispatch.
+    pub fn concurrency_limiter(&self) -> Option<&ConcurrencyLimiter> {
+        self.concurrency_limiter.as_ref()
+    }
+
+    /// The concurrency-limiter keys a task should acquire before dispatch.
+    ///
+    /// Acquire-both: the per-activity bucket (the activity name, when its
+    /// definition declares a `concurrency_limit`) *and* the shared bucket named
+    /// by a call-site `:concurrency-key`, when present. Either or both may be
+    /// absent. Unregistered keys are skipped at acquire time, so a key listed
+    /// here that was never registered is simply never limited.
+    ///
+    /// Returns an empty vec for inline tiers (`Subprocess`/builtins handled
+    /// before a definition is consulted) and for tasks whose definition has no
+    /// concurrency limit and no call-site key.
+    pub fn concurrency_keys(&self, task: &ActivityTask) -> Vec<String> {
+        let mut keys = Vec::new();
+        // Per-activity bucket: only when the definition opts in via
+        // `concurrency_limit`. Inline subprocess/builtin tasks have no
+        // definition and contribute nothing here.
+        if let Some(def) = self.registry.get(&task.name) {
+            if def.concurrency_limit.is_some() {
+                keys.push(task.name.clone());
+            }
+        }
+        // Shared cross-activity bucket from the call site.
+        if let Some(key) = &task.concurrency_key {
+            if !key.is_empty() {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
+
     /// Registers an in-process builtin activity.
     pub fn register_builtin(
         &mut self,
@@ -240,7 +276,7 @@ impl ActivityDispatcher {
             metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "subprocess").increment(1);
             let started = std::time::Instant::now();
             let result = self.subprocess.execute(&task).await;
-            return self.finish_immediate(&task, result, started, None).await;
+            return self.finish_immediate(&task, result, started).await;
         }
 
         // Builtins registered in code win over definitions: an embedder's Rust
@@ -249,7 +285,7 @@ impl ActivityDispatcher {
             metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "builtin").increment(1);
             let started = std::time::Instant::now();
             let result = self.builtins.execute(&task).await;
-            return self.finish_immediate(&task, result, started, None).await;
+            return self.finish_immediate(&task, result, started).await;
         }
 
         let Some(def) = self.registry.get(&task.name).cloned() else {
@@ -321,44 +357,10 @@ impl ActivityDispatcher {
             }
         }
 
-        // Concurrency check: applies only to synchronous tiers. The guard is
-        // held until finish_immediate returns so the slot is not freed until
-        // the result is fully recorded. Queue-backed activities are not limited
-        // here (the external workers are the natural concurrency boundary).
-        let concurrency_guard: Option<ConcurrencyGuard> =
-            if let Some(limiter) = &self.concurrency_limiter {
-                let effective_key = task
-                    .concurrency_key
-                    .as_deref()
-                    .or_else(|| def.concurrency_limit.as_ref().map(|_| task.name.as_str()));
-                if let Some(key) = effective_key {
-                    match limiter.try_acquire(key) {
-                        Some(guard) => Some(guard),
-                        None => {
-                            metrics::counter!(
-                                "gearwork_activity_concurrency_limited_total",
-                                "name" => task.name.clone()
-                            )
-                            .increment(1);
-                            tracing::debug!(
-                                name = %task.name, key,
-                                "activity concurrency-limited; deferring dispatch"
-                            );
-                            // Short fixed backoff — slots free as in-flight work
-                            // completes, so 50 ms is enough to avoid a spin-loop
-                            // while not stalling the workflow for long.
-                            return Ok(ActivityDispatchOutcome::ConcurrencyLimited {
-                                retry_after: Duration::from_millis(50),
-                            });
-                        }
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
+        // Concurrency limiting is no longer enforced here: the runtime acquires
+        // the permits (await, acquire-both) before it spawns the dispatch, and
+        // holds them for the dispatch's lifetime. See
+        // `ActivityDispatcher::concurrency_keys` and the runtime's spawn path.
         let started = std::time::Instant::now();
         match &def.spec {
             // Declared as a builtin but absent from the code registry (checked
@@ -367,12 +369,15 @@ impl ActivityDispatcher {
             ActivitySpec::Builtin => {
                 metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "builtin").increment(1);
                 let result = self.builtins.execute(&task).await;
-                self.finish_immediate(&task, result, started, concurrency_guard).await
+                self.finish_immediate(&task, result, started).await
             }
             ActivitySpec::Subprocess { cmd, args, env } => {
                 metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "subprocess").increment(1);
-                let result = self.subprocess.execute_defined(cmd, args, env, &task, def.log_stdout, def.log_stderr).await;
-                self.finish_immediate(&task, result, started, concurrency_guard).await
+                let result = self
+                    .subprocess
+                    .execute_defined(cmd, args, env, &task, def.log_stdout, def.log_stderr)
+                    .await;
+                self.finish_immediate(&task, result, started).await
             }
             ActivitySpec::Http {
                 method,
@@ -381,7 +386,7 @@ impl ActivityDispatcher {
             } => {
                 metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "http").increment(1);
                 let result = self.http.execute(method, url, headers, &task).await;
-                self.finish_immediate(&task, result, started, concurrency_guard).await
+                self.finish_immediate(&task, result, started).await
             }
             ActivitySpec::Queue { queue } => {
                 metrics::counter!("gearwork_activity_dispatches_total", "name" => task.name.clone(), "tier" => "queue").increment(1);
@@ -396,14 +401,12 @@ impl ActivityDispatcher {
     }
 
     /// Wraps a synchronous executor result, caching a success and recording
-    /// the outcome counters and latency histogram. The `_guard` is held until
-    /// this method returns, then dropped — releasing any concurrency slot.
+    /// the outcome counters and latency histogram.
     async fn finish_immediate(
         &self,
         task: &ActivityTask,
         result: Result<serde_json::Value, ActivityError>,
         started: std::time::Instant,
-        _guard: Option<ConcurrencyGuard>,
     ) -> Result<ActivityDispatchOutcome, EngineError> {
         metrics::histogram!("gearwork_activity_duration_seconds", "name" => task.name.clone())
             .record(started.elapsed().as_secs_f64());
@@ -418,7 +421,6 @@ impl ActivityDispatcher {
                 ActivityDispatchOutcome::ImmediateError(err)
             }
         })
-        // _guard drops here, releasing the concurrency slot.
     }
 
     /// Appends a task to a queue with a current-time FIFO key. Returns the
@@ -449,7 +451,11 @@ impl ActivityDispatcher {
     /// with the error that put it there. Used for undispatchable tasks here
     /// and by the runtime when a leased task exhausts its retries after its
     /// workers were lost.
-    pub fn dead_letter(&self, task: &ActivityTask, error: &ActivityError) -> Result<(), EngineError> {
+    pub fn dead_letter(
+        &self,
+        task: &ActivityTask,
+        error: &ActivityError,
+    ) -> Result<(), EngineError> {
         let payload = serde_json::to_vec(&serde_json::json!({
             "error": {
                 "type": error.error_type,
@@ -477,8 +483,8 @@ impl ActivityDispatcher {
             .await
             .map_err(|e| EngineError::Io(e.to_string()))?;
         // Mirror a lightweight record into the Fjall index for visibility.
-        let expires_at = chrono::Utc::now()
-            + chrono::Duration::seconds(task.ttl_seconds.unwrap_or(3600) as i64);
+        let expires_at =
+            chrono::Utc::now() + chrono::Duration::seconds(task.ttl_seconds.unwrap_or(3600) as i64);
         self.store.put_memo_index(
             key,
             &MemoIndexEntry {
@@ -516,6 +522,7 @@ mod tests {
     fn task(kind: ActivityKind, name: &str, args: serde_json::Value) -> ActivityTask {
         ActivityTask {
             activity_id: Uuid::new_v4(),
+            parent_id: None,
             execution_id: ExecutionId::new(),
             kind,
             name: name.to_string(),
@@ -538,7 +545,11 @@ mod tests {
         let mut d = ActivityDispatcher::new(store);
         d.register_builtin("ping", |_| Ok(serde_json::json!("pong")));
         let out = d
-            .dispatch(task(ActivityKind::Activity, "ping", serde_json::json!({"args": {}})))
+            .dispatch(task(
+                ActivityKind::Activity,
+                "ping",
+                serde_json::json!({"args": {}}),
+            ))
             .await
             .expect("dispatch");
         match out {
@@ -551,7 +562,11 @@ mod tests {
     async fn unknown_activity_errors_and_dead_letters() {
         let (_dir, store) = temp_store();
         let d = ActivityDispatcher::new(store.clone());
-        let t = task(ActivityKind::Activity, "NoSuchThing", serde_json::json!({"args": {}}));
+        let t = task(
+            ActivityKind::Activity,
+            "NoSuchThing",
+            serde_json::json!({"args": {}}),
+        );
         let aid = t.activity_id;
         let out = d.dispatch(t).await.expect("dispatch");
         match out {
@@ -670,7 +685,11 @@ mod tests {
             Ok(serde_json::json!("result"))
         });
 
-        let mut t = task(ActivityKind::Activity, "expensive", serde_json::json!({"args": {}}));
+        let mut t = task(
+            ActivityKind::Activity,
+            "expensive",
+            serde_json::json!({"args": {}}),
+        );
         t.cache_key = Some("the-key".into());
 
         // First call runs the builtin and caches the result.
@@ -679,14 +698,22 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Second call hits the cache; the builtin is not invoked again.
-        let mut t2 = task(ActivityKind::Activity, "expensive", serde_json::json!({"args": {}}));
+        let mut t2 = task(
+            ActivityKind::Activity,
+            "expensive",
+            serde_json::json!({"args": {}}),
+        );
         t2.cache_key = Some("the-key".into());
         let out = d.dispatch(t2).await.expect("dispatch 2");
         match out {
             ActivityDispatchOutcome::Immediate(v) => assert_eq!(v, serde_json::json!("result")),
             other => panic!("expected Immediate, got {other:?}"),
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "executor must not re-run on a cache hit");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "executor must not re-run on a cache hit"
+        );
     }
 
     #[test]
@@ -716,7 +743,9 @@ mod tests {
 
     #[tokio::test]
     async fn auto_cache_key_is_derived_when_no_explicit_key() {
-        use crate::definition::{ActivityDefinition, ActivityRegistry, ActivitySpec, AutoCacheConfig};
+        use crate::definition::{
+            ActivityDefinition, ActivityRegistry, ActivitySpec, AutoCacheConfig,
+        };
 
         let (_dir, store) = temp_store();
         let mut registry = ActivityRegistry::new();
@@ -745,7 +774,9 @@ mod tests {
 
         let memo = crate::memo::MemoStore::from_config(&crate::memo::CacheConfig::default())
             .expect("memo");
-        let d = ActivityDispatcher::new(store).with_registry(registry).with_memo(memo);
+        let d = ActivityDispatcher::new(store)
+            .with_registry(registry)
+            .with_memo(memo);
 
         let task_args = serde_json::json!({"args": {"name": "ada"}});
         let expected_key = derive_cache_key("greet", &task_args);
@@ -772,13 +803,24 @@ mod tests {
         }
 
         // The key stored in the cache matches what derive_cache_key produces.
-        let cached = d.memo.as_ref().unwrap().get(&expected_key).await.expect("get");
-        assert!(cached.is_some(), "auto-derived key must be populated in the cache");
+        let cached = d
+            .memo
+            .as_ref()
+            .unwrap()
+            .get(&expected_key)
+            .await
+            .expect("get");
+        assert!(
+            cached.is_some(),
+            "auto-derived key must be populated in the cache"
+        );
     }
 
     #[tokio::test]
     async fn explicit_cache_key_overrides_auto_cache() {
-        use crate::definition::{ActivityDefinition, ActivityRegistry, ActivitySpec, AutoCacheConfig};
+        use crate::definition::{
+            ActivityDefinition, ActivityRegistry, ActivitySpec, AutoCacheConfig,
+        };
 
         let (_dir, store) = temp_store();
         let mut registry = ActivityRegistry::new();
@@ -807,7 +849,9 @@ mod tests {
 
         let memo = crate::memo::MemoStore::from_config(&crate::memo::CacheConfig::default())
             .expect("memo");
-        let d = ActivityDispatcher::new(store).with_registry(registry).with_memo(memo);
+        let d = ActivityDispatcher::new(store)
+            .with_registry(registry)
+            .with_memo(memo);
 
         // Supply an explicit key; auto_cache must not overwrite it.
         let task_args = serde_json::json!({"args": {"name": "ada"}});
@@ -817,12 +861,21 @@ mod tests {
         let _ = d.dispatch(t).await.expect("dispatch");
 
         // The explicit key has a cached value; the auto-derived key does not.
-        let explicit = d.memo.as_ref().unwrap().get("my-explicit-key").await.expect("get");
+        let explicit = d
+            .memo
+            .as_ref()
+            .unwrap()
+            .get("my-explicit-key")
+            .await
+            .expect("get");
         assert!(explicit.is_some(), "explicit key must be cached");
 
         let auto_key = derive_cache_key("greet", &task_args);
         let auto = d.memo.as_ref().unwrap().get(&auto_key).await.expect("get");
-        assert!(auto.is_none(), "auto-cache key must not be populated when explicit key was supplied");
+        assert!(
+            auto.is_none(),
+            "auto-cache key must not be populated when explicit key was supplied"
+        );
     }
 
     #[tokio::test]

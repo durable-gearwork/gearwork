@@ -14,6 +14,7 @@
 
 pub mod activity_index;
 pub mod ast_codec;
+pub mod audit;
 pub mod error;
 pub mod event;
 pub mod id;
@@ -23,14 +24,15 @@ pub mod queue;
 pub mod state;
 pub mod store;
 
-pub use activity_index::{ActivityPage, ActivityRecord, ActivityStatus};
+pub use activity_index::{ActivityPage, ActivityRecord, ActivityStatus, PmapProgress};
+pub use audit::AuditEntry;
 pub use error::StorageError;
 pub use event::{ActivityError, WorkflowEvent};
 pub use id::{ExecutionId, SequenceNumber};
 pub use lease::LeaseRecord;
 pub use queue::{DequeuedTask, QueuedTask, ScannedTask};
 pub use state::{ExecutionProgress, ExecutionState, ExecutionStatus};
-pub use store::{ExecutionPage, Store};
+pub use store::{AuditPage, ExecutionPage, Store};
 
 #[cfg(test)]
 mod tests {
@@ -68,7 +70,9 @@ mod tests {
             assert_eq!(seq, i as u64);
         }
         for i in 0..3 {
-            let seq = store.append_event(&b, &completed(100 + i)).expect("append b");
+            let seq = store
+                .append_event(&b, &completed(100 + i))
+                .expect("append b");
             assert_eq!(seq, i as u64);
         }
 
@@ -259,6 +263,71 @@ mod tests {
             .expect("page");
         assert!(page.executions.is_empty());
         assert!(page.next_cursor.is_none());
+    }
+
+    #[test]
+    fn audit_log_lists_newest_first_and_paginates() {
+        use crate::audit::AuditEntry;
+        let (_dir, store) = temp_store();
+        let base = chrono::Utc::now();
+
+        // Ten entries with strictly increasing timestamps.
+        for i in 0..10 {
+            let ts = base + chrono::Duration::seconds(i);
+            store
+                .append_audit(
+                    &AuditEntry::new(ts, "cron.create", format!("c{i}"))
+                        .with_source(Some("1.2.3.4:5".into())),
+                )
+                .expect("append");
+        }
+
+        // First page of 4 is newest-first: c9, c8, c7, c6.
+        let page = store.list_audit_page(None, 4).expect("page");
+        assert_eq!(page.entries.len(), 4);
+        assert_eq!(page.entries[0].target, "c9");
+        assert_eq!(page.entries[3].target, "c6");
+        assert_eq!(page.entries[0].source.as_deref(), Some("1.2.3.4:5"));
+
+        // Walk the rest via the cursor; collect all targets.
+        let mut seen = vec![];
+        for e in &page.entries {
+            seen.push(e.target.clone());
+        }
+        let mut cursor = page.next_cursor;
+        while let Some(c) = cursor {
+            let p = store.list_audit_page(Some(&c), 4).expect("page");
+            for e in &p.entries {
+                seen.push(e.target.clone());
+            }
+            cursor = p.next_cursor;
+        }
+        assert_eq!(seen.len(), 10, "all entries returned exactly once");
+        assert_eq!(seen.first().map(String::as_str), Some("c9"));
+        assert_eq!(seen.last().map(String::as_str), Some("c0"));
+    }
+
+    #[test]
+    fn audit_same_millisecond_entries_do_not_collide() {
+        use crate::audit::AuditEntry;
+        let (_dir, store) = temp_store();
+        let ts = chrono::Utc::now();
+        for i in 0..5 {
+            store
+                .append_audit(&AuditEntry::new(ts, "execution.cancel", format!("e{i}")))
+                .expect("append");
+        }
+        let page = store.list_audit_page(None, 50).expect("page");
+        assert_eq!(page.entries.len(), 5, "tie-broken keys, none overwritten");
+    }
+
+    #[test]
+    fn audit_bad_cursor_is_an_error() {
+        let (_dir, store) = temp_store();
+        assert!(matches!(
+            store.list_audit_page(Some("not-hex"), 10),
+            Err(StorageError::InvalidCursor(_))
+        ));
     }
 }
 

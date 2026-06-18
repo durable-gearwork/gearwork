@@ -80,12 +80,7 @@ pub fn assign_activity_ids(expr: &Expr, mint: &mut dyn FnMut() -> Uuid) -> Expr 
         Expr::Map(pairs) => Expr::Map(
             pairs
                 .iter()
-                .map(|(k, v)| {
-                    (
-                        assign_activity_ids(k, mint),
-                        assign_activity_ids(v, mint),
-                    )
-                })
+                .map(|(k, v)| (assign_activity_ids(k, mint), assign_activity_ids(v, mint)))
                 .collect(),
         ),
         atom => atom.clone(),
@@ -121,6 +116,15 @@ pub fn expand_pmap(expr: &Expr) -> Expr {
                     // Keyword args after the collection, e.g. :retry-policy {...}.
                     let extra_kwargs = &items[3..];
 
+                    // The pmap's own id, if it has been assigned one. It becomes
+                    // each child's `:parent-id` so the expanded run-activities
+                    // can be grouped back to the originating pmap for progress.
+                    let pmap_id: Option<Expr> =
+                        extra_kwargs.chunks(2).find_map(|pair| match pair {
+                            [Expr::Keyword(k), v] if k == "activity-id" => Some(v.clone()),
+                            _ => None,
+                        });
+
                     // Collect pmap-level kwargs to forward, skipping the
                     // pmap's own `:activity-id` (which must not be cloned
                     // onto every expanded form — each gets a fresh id later).
@@ -144,6 +148,10 @@ pub fn expand_pmap(expr: &Expr) -> Expr {
                                         Expr::Keyword("args".into()),
                                         item.clone(),
                                     ];
+                                    if let Some(pid) = &pmap_id {
+                                        form.push(Expr::Keyword("parent-id".into()));
+                                        form.push(pid.clone());
+                                    }
                                     form.extend_from_slice(&forwarded);
                                     Expr::List(form)
                                 })
@@ -195,11 +203,19 @@ pub fn inject_results(expr: &Expr, known_results: &HashMap<Uuid, serde_json::Val
                     }
                 }
             }
-            Expr::List(items.iter().map(|e| inject_results(e, known_results)).collect())
+            Expr::List(
+                items
+                    .iter()
+                    .map(|e| inject_results(e, known_results))
+                    .collect(),
+            )
         }
-        Expr::Vector(items) => {
-            Expr::Vector(items.iter().map(|e| inject_results(e, known_results)).collect())
-        }
+        Expr::Vector(items) => Expr::Vector(
+            items
+                .iter()
+                .map(|e| inject_results(e, known_results))
+                .collect(),
+        ),
         Expr::Map(pairs) => Expr::Map(
             pairs
                 .iter()
@@ -273,6 +289,51 @@ mod tests {
                 }
             }
             _ => panic!("expected vector of run-activity forms"),
+        }
+    }
+
+    #[test]
+    fn pmap_stamps_its_id_as_each_childs_parent_id() {
+        // A pmap that already carries an :activity-id (as it would after
+        // assign_activity_ids runs pre-reduction) must forward that id to every
+        // expanded run-activity as :parent-id, so the children group back to it.
+        let pmap_id = "11111111-1111-1111-1111-111111111111";
+        let form = Expr::List(vec![
+            Expr::Symbol("pmap".into()),
+            Expr::String("llm-direct".into()),
+            Expr::Vector(vec![chunk("a"), chunk("b")]),
+            Expr::Keyword("activity-id".into()),
+            Expr::String(pmap_id.into()),
+        ]);
+        let result = expand_pmap(&form);
+        let items = match result {
+            Expr::Vector(items) => items,
+            _ => panic!("expected vector"),
+        };
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            let parts = match item {
+                Expr::List(p) => p,
+                _ => panic!("expected run-activity list"),
+            };
+            // The pmap's own activity-id must NOT be cloned onto the child as an
+            // activity-id (each child gets a fresh one later), but it MUST appear
+            // as the child's parent-id.
+            let mut saw_parent = false;
+            let mut i = 0;
+            while i + 1 < parts.len() {
+                if parts[i] == Expr::Keyword("parent-id".into()) {
+                    assert_eq!(parts[i + 1], Expr::String(pmap_id.into()));
+                    saw_parent = true;
+                }
+                assert_ne!(
+                    parts[i],
+                    Expr::Keyword("activity-id".into()),
+                    "child must not inherit the pmap's activity-id"
+                );
+                i += 1;
+            }
+            assert!(saw_parent, "child is missing :parent-id");
         }
     }
 

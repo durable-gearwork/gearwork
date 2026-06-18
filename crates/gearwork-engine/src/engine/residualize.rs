@@ -12,7 +12,9 @@ use uuid::Uuid;
 
 use chrono::Utc;
 
-use gearwork_storage::{ActivityRecord, ActivityStatus, ExecutionId, ExecutionStatus, Store, WorkflowEvent};
+use gearwork_storage::{
+    ActivityRecord, ActivityStatus, ExecutionId, ExecutionStatus, Store, WorkflowEvent,
+};
 
 use crate::context::restore_context;
 use crate::definition::ActivityRegistry;
@@ -151,6 +153,7 @@ pub(crate) async fn residualize_with_digest(
             let now = Utc::now();
             store.put_activity_record(&ActivityRecord {
                 activity_id: task.activity_id,
+                parent_id: task.parent_id,
                 execution_id: *execution_id,
                 name: task.name.clone(),
                 args: task.args.clone(),

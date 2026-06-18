@@ -9,10 +9,7 @@ use super::WorkflowRuntime;
 
 impl WorkflowRuntime {
     /// Fires a cron schedule: starts a new execution and schedules the next firing.
-    pub(super) async fn handle_cron_fire(
-        &self,
-        cron_name: String,
-    ) -> Result<(), EngineError> {
+    pub(super) async fn handle_cron_fire(&self, cron_name: String) -> Result<(), EngineError> {
         let Some(bytes) = self.store.get_cron(&cron_name)? else {
             tracing::warn!(cron_name, "cron schedule not found; skipping");
             return Ok(());
@@ -52,7 +49,7 @@ impl WorkflowRuntime {
 
     /// Inserts a timer for a cron schedule's next fire time.
     pub async fn schedule_cron_next(&self, def: &crate::cron::CronDef) {
-        let Some(next) = crate::cron::next_fire_after(&def.schedule, Utc::now()) else {
+        let Some(next) = crate::cron::next_fire_for(def, Utc::now()) else {
             tracing::warn!(name = %def.name, "cron schedule has no future fire time");
             return;
         };

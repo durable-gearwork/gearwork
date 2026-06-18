@@ -131,7 +131,10 @@ mod tests {
             assert!(!is_retryable(&e, &policy), "{t} must not be retryable");
         }
         // An ordinary error under the same policy still is.
-        assert!(is_retryable(&ActivityError::new("timeout", "boom"), &policy));
+        assert!(is_retryable(
+            &ActivityError::new("timeout", "boom"),
+            &policy
+        ));
     }
 
     #[test]
@@ -173,7 +176,10 @@ mod tests {
         assert_eq!(p.initial_interval_seconds, 15.0);
         assert_eq!(p.backoff_coefficient, 1.5);
         assert_eq!(p.maximum_interval_seconds, 42.0);
-        assert_eq!(p.non_retryable_error_types, vec!["card-declined".to_string()]);
+        assert_eq!(
+            p.non_retryable_error_types,
+            vec!["card-declined".to_string()]
+        );
     }
 
     #[test]
@@ -182,8 +188,7 @@ mod tests {
         // dropping to the unbounded-retry default.
         let err = toml::from_str::<RetryPolicy>("maxx_attempts = 3").unwrap_err();
         assert!(
-            err.to_string().contains("maxx_attempts")
-                || err.to_string().contains("unknown field"),
+            err.to_string().contains("maxx_attempts") || err.to_string().contains("unknown field"),
             "unexpected error: {err}"
         );
     }

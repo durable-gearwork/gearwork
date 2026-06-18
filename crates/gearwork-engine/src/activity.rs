@@ -59,6 +59,11 @@ pub enum ActivityKind {
 pub struct ActivityTask {
     /// Stable id for this activity invocation.
     pub activity_id: Uuid,
+    /// The activity id of the form that spawned this task, if any. A `pmap`
+    /// stamps each expanded `run-activity` with its own id here so the children
+    /// can be grouped back to the pmap. `None` for top-level activities.
+    #[serde(default)]
+    pub parent_id: Option<Uuid>,
     /// The execution this task belongs to.
     pub execution_id: ExecutionId,
     /// Which opaque form produced the task.
@@ -143,6 +148,19 @@ pub fn parse_activity_form(
                 "run-activity form has no :activity-id; assign ids before parsing".into(),
             ))
         }
+    };
+
+    let parent_id = match kwargs.get("parent-id") {
+        Some(Expr::String(s)) => Some(
+            Uuid::parse_str(s)
+                .map_err(|e| EngineError::MalformedActivity(format!("bad :parent-id: {e}")))?,
+        ),
+        Some(other) => {
+            return Err(EngineError::MalformedActivity(format!(
+                ":parent-id must be a string, got {other}"
+            )))
+        }
+        None => None,
     };
 
     // `:name` is required for activities, subprocesses, and run-workflow.
@@ -319,6 +337,7 @@ pub fn parse_activity_form(
 
     Ok(Some(ActivityTask {
         activity_id,
+        parent_id,
         execution_id,
         kind,
         name,
@@ -348,9 +367,9 @@ fn parse_kwargs(rest: &[Expr]) -> Result<std::collections::HashMap<String, Expr>
                 )))
             }
         };
-        let value = rest.get(i + 1).ok_or_else(|| {
-            EngineError::MalformedActivity(format!(":{key} has no value"))
-        })?;
+        let value = rest
+            .get(i + 1)
+            .ok_or_else(|| EngineError::MalformedActivity(format!(":{key} has no value")))?;
         map.insert(key, value.clone());
         i += 2;
     }
@@ -375,9 +394,9 @@ fn opt_u64(
 /// defaults for any field the workflow omits.
 fn parse_retry_policy(e: &Expr) -> Result<RetryPolicy, EngineError> {
     let value = expr_to_value(e)?;
-    let obj = value.as_object().ok_or_else(|| {
-        EngineError::MalformedActivity(":retry-policy must be a map".into())
-    })?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| EngineError::MalformedActivity(":retry-policy must be a map".into()))?;
     let mut policy = RetryPolicy::default();
     if let Some(v) = obj.get("initial-interval").and_then(|v| v.as_f64()) {
         policy.initial_interval_seconds = v;
@@ -466,7 +485,10 @@ mod tests {
             serde_json::json!({"user-id": "u1", "mode": "fast"}),
             "inner args must be under the 'args' key"
         );
-        assert!(task.args.get("deadline_seconds").is_some(), "deadline_seconds key must be present");
+        assert!(
+            task.args.get("deadline_seconds").is_some(),
+            "deadline_seconds key must be present"
+        );
     }
 
     /// Companion: `run-workflow` with no `:args` must still wrap correctly.

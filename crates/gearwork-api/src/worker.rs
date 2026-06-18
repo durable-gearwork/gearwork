@@ -7,7 +7,9 @@
 //! lease lapses is presumed dead — the engine reclaims the task, and a late
 //! `complete`/`fail` from that worker is rejected with `409 Conflict`.
 
-use axum::extract::{Path, State};
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -16,8 +18,11 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use gearwork_engine::{EngineEvent, DEFAULT_LEASE_SECONDS};
-use gearwork_storage::{ActivityError, ActivityStatus, ExecutionStatus, LeaseRecord, Store, WorkflowEvent};
+use gearwork_storage::{
+    ActivityError, ActivityStatus, ExecutionStatus, LeaseRecord, Store, WorkflowEvent,
+};
 
+use crate::audit;
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -418,6 +423,7 @@ pub struct RequeueBody {
 /// back of the destination queue.
 pub async fn requeue(
     State(state): State<AppState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     Path((src_queue, task_id)): Path<(String, String)>,
     body: Option<Json<RequeueBody>>,
 ) -> Result<Response, ApiError> {
@@ -430,11 +436,17 @@ pub async fn requeue(
         .store
         .requeue_task(activity_id, &src_queue, &dst_queue)
         .map_err(|e| match e {
-            gearwork_storage::StorageError::TaskNotFound(_) => {
-                ApiError::NotFound(task_id.clone())
-            }
+            gearwork_storage::StorageError::TaskNotFound(_) => ApiError::NotFound(task_id.clone()),
             other => ApiError::Storage(other),
         })?;
+
+    audit::record(
+        &state,
+        audit::source_of(&connect_info),
+        "task.requeue",
+        &task_id,
+        Some(format!("{src_queue} -> {dst_queue}")),
+    );
 
     Ok(Json(serde_json::json!({
         "activity_id": task_id,

@@ -10,6 +10,7 @@
 //! happens in the engine loop, not in a request handler.
 
 pub mod activity;
+pub mod audit;
 pub mod auth;
 pub mod batch;
 pub mod cron;
@@ -34,7 +35,10 @@ use axum::Router;
 pub fn worker_router(state: AppState) -> Router {
     Router::new()
         .route("/queues/:queue_name/poll", get(worker::poll))
-        .route("/activities/:activity_id/heartbeat", post(worker::heartbeat))
+        .route(
+            "/activities/:activity_id/heartbeat",
+            post(worker::heartbeat),
+        )
         .route("/activities/:activity_id/complete", post(worker::complete))
         .route("/activities/:activity_id/fail", post(worker::fail))
         .with_state(state)

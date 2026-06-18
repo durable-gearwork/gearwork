@@ -64,7 +64,11 @@ fn one_hundred_thousand_timers_each_fire_once() {
         let fired = wheel.tick(now);
         worst_tick = worst_tick.max(tick_start.elapsed());
         for entry in fired {
-            assert!(seen.insert(entry.timer_id), "timer fired twice: {}", entry.timer_id);
+            assert!(
+                seen.insert(entry.timer_id),
+                "timer fired twice: {}",
+                entry.timer_id
+            );
             fired_total += 1;
         }
     }

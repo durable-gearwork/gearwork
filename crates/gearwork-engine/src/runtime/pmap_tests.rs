@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 /// Comprehensive tests for workflows that call activities and then use `pmap`
 /// to fan out over their results.
 ///
@@ -25,9 +26,7 @@
 ///   21. pmap result count drives downstream activity.
 ///   22. Long sequential chain: build→pmap→merge×2.
 ///   23. pmap IDs are stable across residual replays.
-
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::Utc;
 use tokio::sync::mpsc::Receiver;
@@ -65,7 +64,10 @@ fn runtime_with_builtins() -> (tempfile::TempDir, WorkflowRuntime, Receiver<Engi
     let mut dispatcher = ActivityDispatcher::new(store.clone());
 
     dispatcher.register_builtin("identity", |args| {
-        Ok(args.get("value").cloned().unwrap_or(serde_json::Value::Null))
+        Ok(args
+            .get("value")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null))
     });
 
     dispatcher.register_builtin("double", |args| {
@@ -132,34 +134,18 @@ fn completed_result(rt: &WorkflowRuntime, id: &gearwork_storage::ExecutionId) ->
         .expect("WorkflowCompleted event not found")
 }
 
-/// Polls timers until the execution reaches a terminal status (5 s bound).
-async fn wait_for_terminal(rt: &WorkflowRuntime, id: &gearwork_storage::ExecutionId) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        rt.process_timers().await.expect("process timers");
-        let state = rt.store().require_execution(id).expect("state");
-        if matches!(
-            state.status,
-            ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
-        ) {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "execution did not reach terminal status within 5 s"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-}
-
 // ── 1. Literal-collection pmap ────────────────────────────────────────────────
 
 #[tokio::test]
 async fn pmap_literal_collection_completes_in_one_advance() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(pmap "process" [{:idx 0} {:idx 1} {:idx 2}])"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(
@@ -176,19 +162,75 @@ async fn pmap_literal_collection_completes_in_one_advance() {
     assert!(arr.contains(&serde_json::json!({"result": 20})));
 }
 
+/// Every activity a `pmap` expands carries the pmap's id as its `parent_id`,
+/// and `pmap_progress` folds the children back into one summary keyed by that
+/// id. This is the per-activity tracking the status API reads.
+#[tokio::test]
+async fn pmap_children_share_parent_id_and_progress_folds_them() {
+    let (_dir, rt, mut rx) = runtime_with_builtins();
+    let src = r#"(pmap "process" [{:idx 0} {:idx 1} {:idx 2}])"#;
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
+    rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
+
+    // Pull every activity record for this execution from the global index.
+    let page = rt
+        .store()
+        .list_activity_records_page(None, 500, Some(&id), None, None)
+        .expect("list");
+    let children: Vec<_> = page
+        .records
+        .iter()
+        .filter(|r| r.parent_id.is_some())
+        .collect();
+    assert_eq!(
+        children.len(),
+        3,
+        "all three process activities are pmap children"
+    );
+
+    // They must all share one parent id (the pmap's activity id).
+    let parent_id = children[0].parent_id.expect("parent id");
+    assert!(
+        children.iter().all(|r| r.parent_id == Some(parent_id)),
+        "all children share the same parent id"
+    );
+    // The child's own activity id is distinct from its parent's.
+    assert!(
+        children.iter().all(|r| r.activity_id != parent_id),
+        "a child must not reuse the pmap's id as its own"
+    );
+
+    // The progress fold sees three children, all completed (builtins are sync).
+    let progress = rt.store().pmap_progress(parent_id).expect("progress");
+    assert_eq!(progress.total, 3);
+    assert_eq!(progress.completed, 3);
+    assert_eq!(progress.name.as_deref(), Some("process"));
+}
+
 // ── 2. Activity → pmap ────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn activity_then_pmap_requires_two_advances() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [items (run-activity :name "build" :args {:count 3})]
                    (pmap "process" items))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    let arr = completed_result(&rt, &id).as_array().expect("array").clone();
+    let arr = completed_result(&rt, &id)
+        .as_array()
+        .expect("array")
+        .clone();
     assert_eq!(arr.len(), 3);
     assert!(arr.contains(&serde_json::json!({"result": 0})));
     assert!(arr.contains(&serde_json::json!({"result": 10})));
@@ -199,13 +241,17 @@ async fn activity_then_pmap_requires_two_advances() {
 
 #[tokio::test]
 async fn map_reduce_activity_pmap_then_merge() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [items    (run-activity :name "build" :args {:count 4})
                        partials (pmap "process" items)
                        merged   (run-activity :name "merge" :args {:items partials})]
                    merged)"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -218,13 +264,17 @@ async fn map_reduce_activity_pmap_then_merge() {
 
 #[tokio::test]
 async fn two_parallel_pmaps_both_complete() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [a (pmap "process" [{:idx 0} {:idx 1}])
                        b (pmap "process" [{:idx 2} {:idx 3}])
                        combined (concat a b)]
                    (run-activity :name "merge" :args {:items combined}))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -237,7 +287,7 @@ async fn two_parallel_pmaps_both_complete() {
 
 #[tokio::test]
 async fn sequential_pmap_rounds() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     // Round 1: process → [{:result 10}, {:result 20}].
     // Round 2: wrap each in {:value …} and pass to identity.
     // identity({:value {:result 10}}) returns {:result 10}.
@@ -245,12 +295,19 @@ async fn sequential_pmap_rounds() {
                        wrapped  (map (fn [x] {:value x}) round1)
                        round2   (pmap "identity" wrapped)]
                    round2)"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    let arr = completed_result(&rt, &id).as_array().expect("array").clone();
+    let arr = completed_result(&rt, &id)
+        .as_array()
+        .expect("array")
+        .clone();
     assert_eq!(arr.len(), 2);
     // identity returns the :value field, which is the process result.
     assert!(arr.contains(&serde_json::json!({"result": 10})));
@@ -261,18 +318,25 @@ async fn sequential_pmap_rounds() {
 
 #[tokio::test]
 async fn activity_then_two_pmap_tiers() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [items   (run-activity :name "build" :args {:count 2})
                        tier1   (pmap "process" items)
                        wrapped (map (fn [x] {:value x}) tier1)
                        tier2   (pmap "identity" wrapped)]
                    tier2)"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    let arr = completed_result(&rt, &id).as_array().expect("array").clone();
+    let arr = completed_result(&rt, &id)
+        .as_array()
+        .expect("array")
+        .clone();
     assert_eq!(arr.len(), 2);
     assert!(arr.contains(&serde_json::json!({"result": 0})));
     assert!(arr.contains(&serde_json::json!({"result": 10})));
@@ -287,10 +351,14 @@ async fn activity_then_two_pmap_tiers() {
 
 #[tokio::test]
 async fn pmap_empty_literal_collection_is_engine_bug() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(pmap "process" [])"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     // Document the bug: this should be Completed but is currently Suspended.
@@ -304,11 +372,15 @@ async fn pmap_empty_literal_collection_is_engine_bug() {
 
 #[tokio::test]
 async fn activity_returns_empty_vector_then_pmap_is_engine_bug() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [items (run-activity :name "build" :args {:count 0})]
                    (pmap "process" items))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(
@@ -323,7 +395,7 @@ async fn activity_returns_empty_vector_then_pmap_is_engine_bug() {
 
 #[tokio::test]
 async fn pmap_all_items_fail_non_retryable() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     // `:non-retryable ["forced-error"]` makes each failure inject an error
     // literal immediately rather than scheduling a retry.
     let src = r#"(let [results (pmap "fail-all"
@@ -331,8 +403,12 @@ async fn pmap_all_items_fail_non_retryable() {
                                      :retry-policy {:max-attempts 0
                                                     :non-retryable ["forced-error"]})]
                    (get (nth results 0) :error))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(
@@ -347,14 +423,18 @@ async fn pmap_all_items_fail_non_retryable() {
 
 #[tokio::test]
 async fn pmap_partial_failure_some_items_succeed() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [good (pmap "process" [{:idx 5}])
                        bad  (pmap "fail-all" [{:x 1}]
                                   :retry-policy {:max-attempts 0
                                                  :non-retryable ["forced-error"]})]
                    {:good good :bad-error (get (nth bad 0) :error)})"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -368,18 +448,23 @@ async fn pmap_partial_failure_some_items_succeed() {
 
 #[tokio::test]
 async fn pmap_items_retry_and_succeed() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(pmap "fail-once"
                        [{:x 1}]
                        :retry-policy {:initial-interval 0.02 :max-attempts 3})"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
-
-    wait_for_terminal(&rt, &id).await;
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    let arr = completed_result(&rt, &id).as_array().expect("array").clone();
+    let arr = completed_result(&rt, &id)
+        .as_array()
+        .expect("array")
+        .clone();
     assert_eq!(arr[0], serde_json::json!("recovered"));
 }
 
@@ -387,7 +472,7 @@ async fn pmap_items_retry_and_succeed() {
 
 #[tokio::test]
 async fn pmap_large_collection() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     // Build the collection string using Trongoscript keyword syntax {:idx N}.
     let items_src: String = (0i64..100)
         .map(|i| format!("{{:idx {i}}}"))
@@ -396,10 +481,14 @@ async fn pmap_large_collection() {
     let src = format!(r#"(pmap "process" [{items_src}])"#);
     let id = rt.start_workflow("w".into(), src).await.expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    let arr = completed_result(&rt, &id).as_array().expect("array").clone();
+    let arr = completed_result(&rt, &id)
+        .as_array()
+        .expect("array")
+        .clone();
     assert_eq!(arr.len(), 100);
     assert!(arr.contains(&serde_json::json!({"result": 0})));
     assert!(arr.contains(&serde_json::json!({"result": 500})));
@@ -410,7 +499,7 @@ async fn pmap_large_collection() {
 
 #[tokio::test]
 async fn complex_pipeline_two_pmap_stages_with_activities() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"
     (let [items    (run-activity :name "build"  :args {:count 3})
           stage1   (pmap "process" items)
@@ -419,8 +508,12 @@ async fn complex_pipeline_two_pmap_stages_with_activities() {
           stage2   (pmap "identity" wrapped)
           merged2  (run-activity :name "merge"  :args {:items stage2})]
       {:first merged1 :second merged2})"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -435,18 +528,25 @@ async fn complex_pipeline_two_pmap_stages_with_activities() {
 
 #[tokio::test]
 async fn pmap_args_include_multiple_activity_results() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     // double(3)=6, double(7)=14; process({:idx 6})={:result 60}, process({:idx 14})={:result 140}.
     let src = r#"(let [n1    (run-activity :name "double" :args {:n 3})
                        n2    (run-activity :name "double" :args {:n 7})
                        items [{:idx n1} {:idx n2}]]
                    (pmap "process" items))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    let arr = completed_result(&rt, &id).as_array().expect("array").clone();
+    let arr = completed_result(&rt, &id)
+        .as_array()
+        .expect("array")
+        .clone();
     assert_eq!(arr.len(), 2);
     assert!(arr.contains(&serde_json::json!({"result": 60})));
     assert!(arr.contains(&serde_json::json!({"result": 140})));
@@ -456,18 +556,25 @@ async fn pmap_args_include_multiple_activity_results() {
 
 #[tokio::test]
 async fn nested_pmap_two_levels() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [items   (run-activity :name "build" :args {:count 2})
                        inner   (pmap "process" items)
                        wrapped (map (fn [x] {:value x}) inner)
                        outer   (pmap "identity" wrapped)]
                    outer)"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    let arr = completed_result(&rt, &id).as_array().expect("array").clone();
+    let arr = completed_result(&rt, &id)
+        .as_array()
+        .expect("array")
+        .clone();
     assert_eq!(arr.len(), 2);
     assert!(arr.contains(&serde_json::json!({"result": 0})));
     assert!(arr.contains(&serde_json::json!({"result": 10})));
@@ -477,14 +584,18 @@ async fn nested_pmap_two_levels() {
 
 #[tokio::test]
 async fn pmap_result_nth_index_passed_to_downstream_activity() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [items   (run-activity :name "build" :args {:count 3})
                        results (pmap "process" items)
                        first   (nth results 0)
                        merged  (run-activity :name "merge" :args {:items [first]})]
                    merged)"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -497,13 +608,17 @@ async fn pmap_result_nth_index_passed_to_downstream_activity() {
 
 #[tokio::test]
 async fn pmap_then_save_result_persists_fan_out_output() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [items   (run-activity :name "build" :args {:count 2})
                        results (pmap "process" items)
                        _       (save-result :key "fan-out" :value results)]
                    results)"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -527,32 +642,43 @@ async fn pmap_then_save_result_persists_fan_out_output() {
 
 #[tokio::test]
 async fn failed_activity_before_pmap_process_never_scheduled() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [items (run-activity :name "fail-all"
                                            :args {}
                                            :retry-policy {:max-attempts 0
                                                           :non-retryable ["forced-error"]})]
                    (pmap "process" items))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let history = rt.store().read_history(&id).expect("history");
-    let process_scheduled = history.iter().any(|(_, e)| {
-        matches!(e, WorkflowEvent::ActivityScheduled { name, .. } if name == "process")
-    });
-    assert!(!process_scheduled, "process must never be dispatched when collection activity fails");
+    let process_scheduled = history.iter().any(
+        |(_, e)| matches!(e, WorkflowEvent::ActivityScheduled { name, .. } if name == "process"),
+    );
+    assert!(
+        !process_scheduled,
+        "process must never be dispatched when collection activity fails"
+    );
 }
 
 #[tokio::test]
 async fn failed_activity_before_pmap_is_engine_bug_workflow_hangs() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [items (run-activity :name "fail-all"
                                            :args {}
                                            :retry-policy {:max-attempts 0
                                                           :non-retryable ["forced-error"]})]
                    (pmap "process" items))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     // Document the bug: the workflow should complete but currently hangs Suspended.
@@ -568,13 +694,17 @@ async fn failed_activity_before_pmap_is_engine_bug_workflow_hangs() {
 
 #[tokio::test]
 async fn double_advance_is_idempotent() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [items (run-activity :name "build" :args {:count 2})]
                    (pmap "process" items))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
 
     rt.advance(id).await.expect("first advance");
     rt.advance(id).await.expect("second advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -587,19 +717,26 @@ async fn double_advance_is_idempotent() {
             matches!(e, WorkflowEvent::ActivityScheduled { name, .. } if name == "process")
         })
         .count();
-    assert_eq!(count, 2, "each pmap activity must be scheduled exactly once");
+    assert_eq!(
+        count, 2,
+        "each pmap activity must be scheduled exactly once"
+    );
 }
 
 // ── 19. :retry-policy keyword accepted ───────────────────────────────────────
 
 #[tokio::test]
 async fn pmap_retry_policy_keyword_accepted_without_parse_error() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(pmap "process"
                        [{:idx 0} {:idx 1}]
                        :retry-policy {:initial-interval 0.01 :max-attempts 2})"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -609,16 +746,23 @@ async fn pmap_retry_policy_keyword_accepted_without_parse_error() {
 
 #[tokio::test]
 async fn pmap_in_live_branch_executes() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(if true
                    (pmap "process" [{:idx 7} {:idx 8}])
                    (pmap "fail-all" [{:x 1}]))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    let arr = completed_result(&rt, &id).as_array().expect("array").clone();
+    let arr = completed_result(&rt, &id)
+        .as_array()
+        .expect("array")
+        .clone();
     assert_eq!(arr.len(), 2);
     assert!(arr.contains(&serde_json::json!({"result": 70})));
     assert!(arr.contains(&serde_json::json!({"result": 80})));
@@ -626,23 +770,30 @@ async fn pmap_in_live_branch_executes() {
 
 #[tokio::test]
 async fn pmap_in_dead_branch_not_dispatched() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(if false
                    (pmap "fail-all" [{:x 1}])
                    (pmap "process" [{:idx 3}]))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    let arr = completed_result(&rt, &id).as_array().expect("array").clone();
+    let arr = completed_result(&rt, &id)
+        .as_array()
+        .expect("array")
+        .clone();
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0], serde_json::json!({"result": 30}));
 
     let history = rt.store().read_history(&id).expect("history");
-    let fail_all = history.iter().any(|(_, e)| {
-        matches!(e, WorkflowEvent::ActivityScheduled { name, .. } if name == "fail-all")
-    });
+    let fail_all = history.iter().any(
+        |(_, e)| matches!(e, WorkflowEvent::ActivityScheduled { name, .. } if name == "fail-all"),
+    );
     assert!(!fail_all, "dead-branch pmap must not dispatch");
 }
 
@@ -650,14 +801,18 @@ async fn pmap_in_dead_branch_not_dispatched() {
 
 #[tokio::test]
 async fn pmap_count_passed_to_downstream_activity() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     // build(5) → pmap(5 items) → count=5 → double(5)=10.
     let src = r#"(let [items   (run-activity :name "build" :args {:count 5})
                        results (pmap "process" items)
                        n       (count results)]
                    (run-activity :name "double" :args {:n n}))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -669,7 +824,7 @@ async fn pmap_count_passed_to_downstream_activity() {
 
 #[tokio::test]
 async fn long_sequential_chain_build_pmap_merge_build_pmap_merge() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"
     (let [items1  (run-activity :name "build"  :args {:count 3})
           stage1  (pmap "process" items1)
@@ -678,8 +833,12 @@ async fn long_sequential_chain_build_pmap_merge_build_pmap_merge() {
           stage2  (pmap "process" items2)
           merge2  (run-activity :name "merge"  :args {:items stage2})]
       {:m1 merge1 :m2 merge2})"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
@@ -696,14 +855,16 @@ async fn pmap_activity_ids_are_stable_across_residual_replays() {
     // `build` is still a builtin (immediate) to produce the collection.
     let dir = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(Store::open(dir.path()).expect("open store"));
-    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
 
     let mut registry = crate::definition::ActivityRegistry::new();
     registry
         .insert(
             "slow",
             crate::definition::ActivityDefinition {
-                spec: crate::definition::ActivitySpec::Queue { queue: "work".into() },
+                spec: crate::definition::ActivitySpec::Queue {
+                    queue: "work".into(),
+                },
                 timeout_seconds: None,
                 ttl_seconds: None,
                 lease_seconds: None,
@@ -720,7 +881,11 @@ async fn pmap_activity_ids_are_stable_across_residual_replays() {
 
     let mut base = ActivityDispatcher::new(store.clone());
     base.register_builtin("build", |args| {
-        let count = args.get("count").and_then(|v| v.as_f64()).map(|f| f as u64).unwrap_or(2);
+        let count = args
+            .get("count")
+            .and_then(|v| v.as_f64())
+            .map(|f| f as u64)
+            .unwrap_or(2);
         let items: Vec<serde_json::Value> =
             (0..count).map(|i| serde_json::json!({"idx": i})).collect();
         Ok(serde_json::Value::Array(items))
@@ -733,14 +898,38 @@ async fn pmap_activity_ids_are_stable_across_residual_replays() {
 
     let src = r#"(let [items (run-activity :name "build" :args {:count 2})]
                    (pmap "slow" items))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
 
-    // Advance 1: `build` completes (builtin); pmap expands; two slow tasks enqueued.
+    // Advance 1 kicks off `build`. Dispatch is asynchronous now: `build` runs in
+    // a spawned task and wakes the loop, the pmap expands on the re-advance, and
+    // the two `slow` activities enqueue from their own spawned tasks. Pump the
+    // loop (tick timers + drain wakes) until both tasks land on the queue.
     rt.advance(id).await.expect("advance 1");
-
-    // Dequeue both tasks to learn their activity IDs.
-    let t1 = store.dequeue_task("work").expect("deq 1").expect("task 1");
-    let t2 = store.dequeue_task("work").expect("deq 2").expect("task 2");
+    let (t1, t2) = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut tasks = Vec::new();
+        loop {
+            rt.process_timers().await.expect("timers");
+            while let Ok(event) = rx.try_recv() {
+                rt.handle_event_for_test(event).await;
+            }
+            while let Some(t) = store.dequeue_task("work").expect("deq") {
+                tasks.push(t);
+            }
+            if tasks.len() >= 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the two slow activities never reached the queue"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        (tasks.remove(0), tasks.remove(0))
+    };
     let aid1 = t1.activity_id;
     let aid2 = t2.activity_id;
 
@@ -750,13 +939,26 @@ async fn pmap_activity_ids_are_stable_across_residual_replays() {
 
     // Complete both activities with the original IDs.
     store
-        .append_event(&id, &WorkflowEvent::ActivityCompleted { activity_id: aid1, result: serde_json::json!({"done": 1}) })
+        .append_event(
+            &id,
+            &WorkflowEvent::ActivityCompleted {
+                activity_id: aid1,
+                result: serde_json::json!({"done": 1}),
+            },
+        )
         .expect("complete 1");
     store
-        .append_event(&id, &WorkflowEvent::ActivityCompleted { activity_id: aid2, result: serde_json::json!({"done": 2}) })
+        .append_event(
+            &id,
+            &WorkflowEvent::ActivityCompleted {
+                activity_id: aid2,
+                result: serde_json::json!({"done": 2}),
+            },
+        )
         .expect("complete 2");
 
     rt.advance(id).await.expect("advance 3");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = store.require_execution(&id).expect("state");
     assert_eq!(
@@ -770,16 +972,27 @@ async fn pmap_activity_ids_are_stable_across_residual_replays() {
 
 #[tokio::test]
 async fn pmap_single_item_result_stays_in_vector() {
-    let (_dir, rt, _rx) = runtime_with_builtins();
+    let (_dir, rt, mut rx) = runtime_with_builtins();
     let src = r#"(let [items (run-activity :name "build" :args {:count 1})]
                    (pmap "process" items))"#;
-    let id = rt.start_workflow("w".into(), src.into()).await.expect("start");
+    let id = rt
+        .start_workflow("w".into(), src.into())
+        .await
+        .expect("start");
     rt.advance(id).await.expect("advance");
+    rt.drive_to_terminal(&mut rx, &id).await;
 
     let state = rt.store().require_execution(&id).expect("state");
     assert_eq!(state.status, ExecutionStatus::Completed);
-    let arr = completed_result(&rt, &id).as_array().expect("array").clone();
-    assert_eq!(arr.len(), 1, "single-item pmap must return a 1-element vector");
+    let arr = completed_result(&rt, &id)
+        .as_array()
+        .expect("array")
+        .clone();
+    assert_eq!(
+        arr.len(),
+        1,
+        "single-item pmap must return a 1-element vector"
+    );
     assert_eq!(arr[0], serde_json::json!({"result": 0}));
 }
 

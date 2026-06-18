@@ -13,8 +13,8 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use gearwork_engine::{
-    rebuild_wheel, ActivityDispatcher, ActivityLogger, ActivityRegistry, ConfigFactory, MemoStore,
-    RateLimiter, WorkflowRuntime,
+    rebuild_wheel, ActivityDispatcher, ActivityLogger, ActivityRegistry, ConcurrencyLimiter,
+    ConfigFactory, MemoStore, RateLimiter, WorkflowRuntime,
 };
 use gearwork_storage::Store;
 use trongoscript::eval::EvalConfig;
@@ -23,7 +23,11 @@ use crate::config::Config;
 
 /// Command-line arguments.
 #[derive(Debug, Parser)]
-#[command(name = "gearwork", version, about = "A single-server durable execution engine")]
+#[command(
+    name = "gearwork",
+    version,
+    about = "A single-server durable execution engine"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -141,15 +145,14 @@ async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
             std::collections::HashMap::new()
         };
 
-    let metrics_handle = match metrics_exporter_prometheus::PrometheusBuilder::new()
-        .install_recorder()
-    {
-        Ok(handle) => Some(handle),
-        Err(e) => {
-            tracing::warn!("metrics recorder not installed: {e}");
-            None
-        }
-    };
+    let metrics_handle =
+        match metrics_exporter_prometheus::PrometheusBuilder::new().install_recorder() {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                tracing::warn!("metrics recorder not installed: {e}");
+                None
+            }
+        };
 
     let log_dir = config.data_dir.join("logs");
     std::fs::create_dir_all(&log_dir)
@@ -170,19 +173,44 @@ async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         rate_limiter.register(key.clone(), policy.clone());
     }
     if !config.rate_limits.is_empty() {
-        tracing::info!(count = config.rate_limits.len(), "loaded rate-limit buckets");
+        tracing::info!(
+            count = config.rate_limits.len(),
+            "loaded rate-limit buckets"
+        );
     }
 
-    let api_base_url = format!(
-        "http://{}",
-        config.bind_addr
+    // Concurrency limiting. The global cap bounds total in-flight dispatches so
+    // a large pmap fan-out cannot fork unbounded subprocesses. Per-activity
+    // buckets come from each definition's `concurrency_limit` (registered under
+    // the activity name); shared cross-activity buckets come from the
+    // `[concurrency]` config block (referenced by a call-site :concurrency-key).
+    let concurrency_limiter =
+        ConcurrencyLimiter::new().with_global_limit(config.max_concurrent_dispatches);
+    let mut per_activity_limits = 0usize;
+    for (name, def) in config.activities.iter().chain(extra_activities.iter()) {
+        if let Some(policy) = &def.concurrency_limit {
+            concurrency_limiter.register(name.clone(), policy.clone());
+            per_activity_limits += 1;
+        }
+    }
+    for (key, policy) in &config.concurrency {
+        concurrency_limiter.register(key.clone(), policy.clone());
+    }
+    tracing::info!(
+        global = config.max_concurrent_dispatches,
+        per_activity = per_activity_limits,
+        shared = config.concurrency.len(),
+        "configured concurrency limiting"
     );
+
+    let api_base_url = format!("http://{}", config.bind_addr);
     let activity_logger = ActivityLogger::new(reqwest::Client::new(), api_base_url);
 
     let dispatcher = ActivityDispatcher::new(store.clone())
         .with_memo(memo.clone())
         .with_registry(registry)
         .with_rate_limiter(rate_limiter)
+        .with_concurrency_limiter(concurrency_limiter)
         .with_activity_logger(activity_logger);
     let dispatcher = register_default_builtins(dispatcher);
     let dispatcher = Arc::new(dispatcher);
@@ -345,23 +373,25 @@ fn make_eval_config(memo: &MemoStore) -> EvalConfig {
     let memo = memo.clone();
     EvalConfig::new().with_host_builtin(
         "gw/invalidate-cache",
-        std::sync::Arc::new(move |_ctx: &mut trongoscript::eval::Context, args: &[Value]| {
-            let key = args
-                .first()
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| trongoscript::BuiltinError::ArgError {
-                    function: "gw/invalidate-cache".to_string(),
-                    message: "expects a string cache key".to_string(),
-                })?
-                .to_string();
-            let memo = memo.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = memo.invalidate(&key).await;
-                });
-            }
-            Ok(Value::Null)
-        }),
+        std::sync::Arc::new(
+            move |_ctx: &mut trongoscript::eval::Context, args: &[Value]| {
+                let key = args
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| trongoscript::BuiltinError::ArgError {
+                        function: "gw/invalidate-cache".to_string(),
+                        message: "expects a string cache key".to_string(),
+                    })?
+                    .to_string();
+                let memo = memo.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = memo.invalidate(&key).await;
+                    });
+                }
+                Ok(Value::Null)
+            },
+        ),
     )
 }
 
@@ -410,7 +440,10 @@ mod tests {
     #[test]
     fn accepts_long_unit_aliases_and_whitespace() {
         assert_eq!(parse_duration("10sec").unwrap(), Duration::from_secs(10));
-        assert_eq!(parse_duration("  2mins ").unwrap(), Duration::from_secs(120));
+        assert_eq!(
+            parse_duration("  2mins ").unwrap(),
+            Duration::from_secs(120)
+        );
         assert_eq!(parse_duration("3hrs").unwrap(), Duration::from_secs(10_800));
     }
 

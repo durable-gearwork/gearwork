@@ -52,6 +52,7 @@ thiserror = "1.0"
 
 # Cron expression parsing and next-fire computation.
 cron = "0.16"
+chrono-tz = "0.10"
 
 # CLI and config.
 clap = { version = "4.5", features = ["derive"] }

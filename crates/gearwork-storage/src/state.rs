@@ -81,7 +81,11 @@ pub struct ExecutionState {
 
 impl ExecutionState {
     /// Creates a fresh `Running` execution record stamped at `now`.
-    pub fn new(execution_id: ExecutionId, workflow_id: impl Into<String>, now: DateTime<Utc>) -> Self {
+    pub fn new(
+        execution_id: ExecutionId,
+        workflow_id: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> Self {
         Self {
             execution_id,
             workflow_id: workflow_id.into(),

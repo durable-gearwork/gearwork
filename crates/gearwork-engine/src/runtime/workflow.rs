@@ -139,10 +139,8 @@ impl WorkflowRuntime {
         tracing::info!(%execution_id, ?reason, "cancelling execution");
         // The durable record precedes the status flip, mirroring every other
         // decision the engine makes.
-        self.store.append_event(
-            &execution_id,
-            &WorkflowEvent::WorkflowCancelled { reason },
-        )?;
+        self.store
+            .append_event(&execution_id, &WorkflowEvent::WorkflowCancelled { reason })?;
         state.status = ExecutionStatus::Cancelled;
         self.store.put_execution(&state)?;
         // A cancelled execution will never advance again; drop its in-memory

@@ -41,6 +41,9 @@ mod pmap_tests;
 #[cfg(test)]
 mod pmap_subprocess_tests;
 
+#[cfg(test)]
+mod concurrency_tests;
+
 /// How often the runtime ticks the timer wheel.
 pub(crate) const TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
@@ -187,6 +190,51 @@ impl WorkflowRuntime {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
+    }
+
+    /// Test driver: run the real engine loop — tick timers and drain queued
+    /// engine events through [`handle_event`](Self::handle_event) — until the
+    /// execution reaches a terminal state or the deadline elapses.
+    ///
+    /// Dispatch is asynchronous (each activity is spawned and reports back via
+    /// an engine event), so a single [`advance`](Self::advance) no longer drives
+    /// a workflow to completion. Tests that used to assert right after `advance`
+    /// must pump this loop, exactly as the production [`run`](Self::run) loop
+    /// does. Panics on timeout so a stalled workflow fails loudly rather than
+    /// hanging the test binary.
+    #[cfg(test)]
+    pub(crate) async fn drive_to_terminal(
+        &self,
+        rx: &mut Receiver<EngineEvent>,
+        execution_id: &ExecutionId,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            self.process_timers().await.expect("process timers");
+            // Drain whatever wakes have queued without blocking.
+            while let Ok(event) = rx.try_recv() {
+                self.handle_event(event).await.expect("handle event");
+            }
+            if self
+                .execution_is_terminal(execution_id)
+                .expect("terminal check")
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "execution {execution_id} did not reach a terminal state within 15 s \
+                 (a stalled async dispatch or a dropped wake event)"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Test access to [`handle_event`](Self::handle_event) for drivers that need
+    /// to drain wakes without looping all the way to a terminal state.
+    #[cfg(test)]
+    pub(crate) async fn handle_event_for_test(&self, event: EngineEvent) {
+        self.handle_event(event).await.expect("handle event");
     }
 
     /// Handles one engine event by advancing the relevant execution.

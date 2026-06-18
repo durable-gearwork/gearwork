@@ -36,8 +36,8 @@ pub struct WorkflowDef {
 /// the `defworkflow` forms are returned. A malformed `defworkflow` (missing
 /// name, non-vector params, a non-symbol parameter) is an error.
 pub fn extract_definitions(source: &str) -> Result<Vec<WorkflowDef>, EngineError> {
-    let module = trongoscript_parser::parse_module(source)
-        .map_err(|e| EngineError::Parse(e.to_string()))?;
+    let module =
+        trongoscript_parser::parse_module(source).map_err(|e| EngineError::Parse(e.to_string()))?;
 
     let mut defs = Vec::new();
     for form in &module.forms {
@@ -61,11 +61,7 @@ fn parse_one(items: &[Expr]) -> Result<WorkflowDef, EngineError> {
     // items[0] is the `defworkflow` symbol.
     let name = match items.get(1) {
         Some(Expr::Symbol(s)) => s.clone(),
-        _ => {
-            return Err(EngineError::Parse(
-                "defworkflow needs a name symbol".into(),
-            ))
-        }
+        _ => return Err(EngineError::Parse("defworkflow needs a name symbol".into())),
     };
     let params = match items.get(2) {
         Some(Expr::Vector(ps)) => {
@@ -93,9 +89,9 @@ fn parse_one(items: &[Expr]) -> Result<WorkflowDef, EngineError> {
     let mut deadline_seconds = None;
     let mut body_start = 3;
     while let Some(Expr::Keyword(k)) = items.get(body_start) {
-        let value = items.get(body_start + 1).ok_or_else(|| {
-            EngineError::Parse(format!("defworkflow option :{k} has no value"))
-        })?;
+        let value = items
+            .get(body_start + 1)
+            .ok_or_else(|| EngineError::Parse(format!("defworkflow option :{k} has no value")))?;
         match k.as_str() {
             "deadline-seconds" => match value {
                 Expr::Number(n) if *n > 0.0 => deadline_seconds = Some(*n),
@@ -115,9 +111,7 @@ fn parse_one(items: &[Expr]) -> Result<WorkflowDef, EngineError> {
     }
 
     if items.len() <= body_start {
-        return Err(EngineError::Parse(
-            "defworkflow needs a body".into(),
-        ));
+        return Err(EngineError::Parse("defworkflow needs a body".into()));
     }
 
     // Wrap the body forms in a `(do ...)` so the whole body reduces as one
@@ -180,7 +174,8 @@ mod tests {
 
     #[test]
     fn parses_a_deadline_option() {
-        let src = r#"(defworkflow slow [x] :deadline-seconds 90 (run-activity :name "a" :args {:x x}))"#;
+        let src =
+            r#"(defworkflow slow [x] :deadline-seconds 90 (run-activity :name "a" :args {:x x}))"#;
         let defs = extract_definitions(src).expect("extract");
         assert_eq!(defs[0].deadline_seconds, Some(90.0));
         // The option is not part of the body.

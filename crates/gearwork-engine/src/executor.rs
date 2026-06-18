@@ -52,7 +52,10 @@ impl BuiltinExecutor {
     pub fn register(
         &mut self,
         name: impl Into<String>,
-        f: impl Fn(serde_json::Value) -> Result<serde_json::Value, ActivityError> + Send + Sync + 'static,
+        f: impl Fn(serde_json::Value) -> Result<serde_json::Value, ActivityError>
+            + Send
+            + Sync
+            + 'static,
     ) {
         self.builtins.insert(name.into(), Arc::new(f));
     }
@@ -77,7 +80,11 @@ impl ActivityExecutor for BuiltinExecutor {
     async fn execute(&self, task: &ActivityTask) -> Result<serde_json::Value, ActivityError> {
         match self.builtins.get(&task.name) {
             Some(f) => {
-                let inner = task.args.get("args").cloned().unwrap_or_else(|| task.args.clone());
+                let inner = task
+                    .args
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| task.args.clone());
                 f(inner)
             }
             None => Err(ActivityError::new(
@@ -98,6 +105,7 @@ mod tests {
     fn task(name: &str, args: serde_json::Value) -> ActivityTask {
         ActivityTask {
             activity_id: Uuid::new_v4(),
+            parent_id: None,
             execution_id: ExecutionId::new(),
             kind: ActivityKind::Activity,
             name: name.to_string(),
@@ -118,9 +126,10 @@ mod tests {
     async fn registered_builtin_runs_synchronously() {
         let mut exec = BuiltinExecutor::new();
         exec.register("double", |args| {
-            let n = args.get("n").and_then(|v| v.as_i64()).ok_or_else(|| {
-                ActivityError::new("bad-args", "missing :n")
-            })?;
+            let n = args
+                .get("n")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ActivityError::new("bad-args", "missing :n"))?;
             Ok(serde_json::json!(n * 2))
         });
         let out = exec

@@ -88,8 +88,7 @@ pub async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(0);
             let pid = std::process::id();
             let p = std::env::temp_dir().join(format!("gearwork-{pid}-{ts}"));
-            std::fs::create_dir_all(&p)
-                .map_err(|e| format!("cannot create temp data dir: {e}"))?;
+            std::fs::create_dir_all(&p).map_err(|e| format!("cannot create temp data dir: {e}"))?;
             p
         }
     };
@@ -237,8 +236,9 @@ pub async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
 
             // Write named results to the output directory, if requested.
             if let Some(output_dir) = &args.output_dir {
-                std::fs::create_dir_all(output_dir)
-                    .map_err(|e| format!("cannot create output dir {}: {e}", output_dir.display()))?;
+                std::fs::create_dir_all(output_dir).map_err(|e| {
+                    format!("cannot create output dir {}: {e}", output_dir.display())
+                })?;
                 let results = store.list_results(&execution_id)?;
                 for (key, bytes) in &results {
                     let filename = if key.ends_with(".json") {
@@ -247,7 +247,10 @@ pub async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
                         format!("{key}.json")
                     };
                     // Reject keys that would escape the output directory.
-                    if filename.contains('/') || filename.contains('\\') || filename.starts_with('.') {
+                    if filename.contains('/')
+                        || filename.contains('\\')
+                        || filename.starts_with('.')
+                    {
                         tracing::warn!(key, "skipping result with unsafe key");
                         continue;
                     }
@@ -261,7 +264,11 @@ pub async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
                     tracing::info!(key, path = %path.display(), "wrote result");
                 }
                 if !results.is_empty() {
-                    eprintln!("wrote {} result(s) to {}", results.len(), output_dir.display());
+                    eprintln!(
+                        "wrote {} result(s) to {}",
+                        results.len(),
+                        output_dir.display()
+                    );
                 }
             }
 
@@ -276,7 +283,10 @@ pub async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
                     None
                 }
             });
-            eprintln!("workflow failed: {}", error.unwrap_or_else(|| "unknown".into()));
+            eprintln!(
+                "workflow failed: {}",
+                error.unwrap_or_else(|| "unknown".into())
+            );
             std::process::exit(1);
         }
         ExecutionStatus::Cancelled => {

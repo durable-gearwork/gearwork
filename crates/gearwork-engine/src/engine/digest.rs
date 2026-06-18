@@ -84,9 +84,7 @@ impl HistoryDigest {
     }
 
     /// Failure count and latest error per activity, for the failure decider.
-    pub(crate) fn failures(
-        &self,
-    ) -> (&HashMap<Uuid, u32>, &HashMap<Uuid, ActivityError>) {
+    pub(crate) fn failures(&self) -> (&HashMap<Uuid, u32>, &HashMap<Uuid, ActivityError>) {
         (&self.fail_counts, &self.last_error)
     }
 

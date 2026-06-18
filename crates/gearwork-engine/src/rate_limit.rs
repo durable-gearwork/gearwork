@@ -5,16 +5,22 @@
 //! site (`:rate-key "..."`) to share a quota across types or scope per-tenant.
 //! Windows reset on fixed epoch boundaries, not on the first request.
 //!
-//! **Concurrency limiting** (`ConcurrencyLimiter`): caps how many synchronous
-//! dispatches of a given activity may be in-flight at once. A workflow can
-//! override the bucket key with `:concurrency-key "..."`. The limiter hands
-//! back a [`ConcurrencyGuard`]; dropping it releases the slot.
+//! **Concurrency limiting** (`ConcurrencyLimiter`): caps how many in-flight
+//! dispatches of a given activity may run at once. A workflow can override the
+//! bucket key with `:concurrency-key "..."`. The limiter is async: a caller
+//! `await`s a permit, so a blocked dispatch parks until a slot frees instead of
+//! poll-retrying. Acquisition is *acquire-both*: when an activity names both a
+//! per-activity limit and a shared `:concurrency-key`, the caller holds a permit
+//! for each, plus a server-wide global permit that caps total in-flight
+//! dispatches. Dropping the returned [`ConcurrencyGuard`] releases every permit
+//! it holds.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The per-activity-definition rate limit configuration: capacity and window
 /// size. The key is supplied by the registry (the activity name) or overridden
@@ -127,104 +133,134 @@ pub struct ConcurrencyPolicy {
     pub max_concurrent: u32,
 }
 
-#[derive(Debug)]
-struct ConcurrencySlot {
-    max_concurrent: u32,
-    in_flight: u32,
-}
-
-impl ConcurrencySlot {
-    fn new(policy: &ConcurrencyPolicy) -> Self {
-        Self {
-            max_concurrent: policy.max_concurrent,
-            in_flight: 0,
-        }
-    }
-
-    /// Tries to acquire one slot. Returns `true` on success.
-    fn try_acquire(&mut self) -> bool {
-        if self.in_flight < self.max_concurrent {
-            self.in_flight += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn release(&mut self) {
-        self.in_flight = self.in_flight.saturating_sub(1);
-    }
-}
-
-/// RAII guard that releases one concurrency slot when dropped.
+/// RAII guard holding every permit a dispatch acquired — the global permit plus
+/// the per-activity and shared-key permits. Each is an [`OwnedSemaphorePermit`]
+/// whose `Drop` returns the slot to its semaphore, so dropping this guard
+/// releases all of them at once. Held for the lifetime of the dispatch.
 pub struct ConcurrencyGuard {
-    key: String,
-    slots: Arc<Mutex<HashMap<String, ConcurrencySlot>>>,
+    // Permits are released in field order on drop; the order does not matter.
+    _permits: Vec<OwnedSemaphorePermit>,
 }
 
-impl Drop for ConcurrencyGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.slots.lock() {
-            if let Some(slot) = guard.get_mut(&self.key) {
-                slot.release();
-            }
+/// Holds the named per-key semaphores plus the server-wide global cap. Shared
+/// behind `Arc`s so the dispatcher and runtime hold cheap clones.
+#[derive(Clone)]
+pub struct ConcurrencyLimiter {
+    /// Per-key semaphores, keyed by activity name or shared `:concurrency-key`.
+    keys: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    /// Server-wide cap on total in-flight dispatches. `None` disables it.
+    global: Option<Arc<Semaphore>>,
+}
+
+impl Default for ConcurrencyLimiter {
+    fn default() -> Self {
+        Self {
+            keys: Arc::new(Mutex::new(HashMap::new())),
+            global: None,
         }
     }
-}
-
-/// Holds all named concurrency slots. Shared behind an `Arc`.
-#[derive(Clone, Default)]
-pub struct ConcurrencyLimiter {
-    slots: Arc<Mutex<HashMap<String, ConcurrencySlot>>>,
 }
 
 impl ConcurrencyLimiter {
-    /// Creates a new, empty limiter.
+    /// Creates a new limiter with no global cap and no registered keys.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers a named slot with its policy. Calling this again for an
-    /// existing name replaces the policy (in-flight count resets to zero).
+    /// Sets the server-wide cap on total in-flight dispatches. Every acquire
+    /// takes one global permit in addition to its per-key permits, so this
+    /// bounds parallelism even for activities that declare no per-activity
+    /// limit. A `max` of zero leaves the global cap disabled.
+    pub fn with_global_limit(mut self, max: usize) -> Self {
+        self.global = (max > 0).then(|| Arc::new(Semaphore::new(max)));
+        self
+    }
+
+    /// Registers a named semaphore with its policy. Re-registering a name
+    /// replaces the semaphore (its in-flight count resets to zero); only call
+    /// this at startup before any dispatch runs.
     pub fn register(&self, key: impl Into<String>, policy: ConcurrencyPolicy) {
-        let mut guard = self.slots.lock().expect("concurrency-limiter lock");
-        guard.insert(key.into(), ConcurrencySlot::new(&policy));
+        let mut guard = self.keys.lock().expect("concurrency-limiter lock");
+        guard.insert(
+            key.into(),
+            Arc::new(Semaphore::new(policy.max_concurrent as usize)),
+        );
     }
 
-    /// Tries to acquire a slot from the named bucket.
+    /// Looks up the semaphore for a key, if one is registered.
+    fn semaphore(&self, key: &str) -> Option<Arc<Semaphore>> {
+        self.keys
+            .lock()
+            .expect("concurrency-limiter lock")
+            .get(key)
+            .cloned()
+    }
+
+    /// Acquires a slot for a dispatch, awaiting until one is free.
     ///
-    /// Returns `Some(guard)` when the slot was acquired; the slot is released
-    /// when the guard is dropped. Returns `None` when all slots are occupied.
+    /// Acquire-both: every registered key in `keys` contributes a permit, and
+    /// (when configured) the global cap contributes one more. Unregistered keys
+    /// are skipped — an unknown `:concurrency-key` is never limited, matching
+    /// the [`RateLimiter`] convention. Pass the activity name and/or the
+    /// shared-key, in any order; duplicates collapse since both resolve to the
+    /// same semaphore only if they are the same string.
     ///
-    /// Unregistered keys are never limited (same convention as `RateLimiter`).
-    pub fn try_acquire(&self, key: &str) -> Option<ConcurrencyGuard> {
-        let mut guard = self.slots.lock().expect("concurrency-limiter lock");
-        let slot = guard.get_mut(key)?;
-        if slot.try_acquire() {
-            Some(ConcurrencyGuard {
-                key: key.to_string(),
-                slots: Arc::clone(&self.slots),
-            })
-        } else {
-            None
+    /// The returned guard holds all acquired permits until dropped. Because the
+    /// semaphores are never closed, acquisition cannot fail; the awaits resolve
+    /// as slots free.
+    pub async fn acquire(&self, keys: &[&str]) -> ConcurrencyGuard {
+        let mut permits = Vec::with_capacity(keys.len() + 1);
+        // Global permit first so a flood of one activity cannot starve the
+        // global pool only after taking its per-key slot.
+        if let Some(global) = &self.global {
+            permits.push(
+                Arc::clone(global)
+                    .acquire_owned()
+                    .await
+                    .expect("global concurrency semaphore is never closed"),
+            );
         }
+        // De-dup keys so passing the same string twice does not take two slots.
+        let mut seen: Vec<&str> = Vec::with_capacity(keys.len());
+        for key in keys {
+            if key.is_empty() || seen.contains(key) {
+                continue;
+            }
+            seen.push(key);
+            if let Some(sem) = self.semaphore(key) {
+                permits.push(
+                    sem.acquire_owned()
+                        .await
+                        .expect("per-key concurrency semaphore is never closed"),
+                );
+            }
+        }
+        ConcurrencyGuard { _permits: permits }
     }
 
-    /// The number of registered slots.
+    /// Whether any per-key limit or a global cap is configured. When false the
+    /// limiter is a no-op and callers can skip the acquire hop entirely.
+    pub fn is_active(&self) -> bool {
+        self.global.is_some() || !self.keys.lock().expect("lock").is_empty()
+    }
+
+    /// The number of registered keys.
     #[cfg(test)]
     pub fn slot_count(&self) -> usize {
-        self.slots.lock().expect("lock").len()
+        self.keys.lock().expect("lock").len()
     }
 
-    /// The current in-flight count for a key.
+    /// The number of permits currently available for a key (for assertions).
+    /// Returns `None` for an unregistered key.
     #[cfg(test)]
-    pub fn in_flight(&self, key: &str) -> u32 {
-        self.slots
-            .lock()
-            .expect("lock")
-            .get(key)
-            .map(|s| s.in_flight)
-            .unwrap_or(0)
+    pub fn available(&self, key: &str) -> Option<usize> {
+        self.semaphore(key).map(|s| s.available_permits())
+    }
+
+    /// Available global permits, if a global cap is set.
+    #[cfg(test)]
+    pub fn global_available(&self) -> Option<usize> {
+        self.global.as_ref().map(|s| s.available_permits())
     }
 }
 
@@ -235,7 +271,13 @@ mod tests {
     #[test]
     fn allows_up_to_max_then_blocks() {
         let rl = RateLimiter::new();
-        rl.register("send-email", RateLimitPolicy { max_per_window: 3, window_seconds: 60 });
+        rl.register(
+            "send-email",
+            RateLimitPolicy {
+                max_per_window: 3,
+                window_seconds: 60,
+            },
+        );
 
         // First three succeed.
         assert!(rl.try_acquire("send-email").is_none());
@@ -259,7 +301,13 @@ mod tests {
     fn window_reset_refills_the_bucket() {
         let rl = RateLimiter::new();
         // A one-second window so we can actually expire it in a unit test.
-        rl.register("fast", RateLimitPolicy { max_per_window: 1, window_seconds: 1 });
+        rl.register(
+            "fast",
+            RateLimitPolicy {
+                max_per_window: 1,
+                window_seconds: 1,
+            },
+        );
         assert!(rl.try_acquire("fast").is_none()); // allowed
         assert!(rl.try_acquire("fast").is_some()); // blocked
 
@@ -272,49 +320,121 @@ mod tests {
         }
 
         // Now the window has reset; the next call should succeed.
-        assert!(rl.try_acquire("fast").is_none(), "should succeed after window reset");
+        assert!(
+            rl.try_acquire("fast").is_none(),
+            "should succeed after window reset"
+        );
     }
 
     // --- ConcurrencyLimiter tests ---
 
-    #[test]
-    fn concurrency_allows_up_to_max_then_blocks() {
+    #[tokio::test]
+    async fn concurrency_allows_up_to_max_then_parks() {
         let cl = ConcurrencyLimiter::new();
         cl.register("resize", ConcurrencyPolicy { max_concurrent: 2 });
 
-        let g1 = cl.try_acquire("resize");
-        assert!(g1.is_some());
-        let g2 = cl.try_acquire("resize");
-        assert!(g2.is_some());
-        // Third is over the limit.
-        assert!(cl.try_acquire("resize").is_none());
+        let g1 = cl.acquire(&["resize"]).await;
+        let g2 = cl.acquire(&["resize"]).await;
+        assert_eq!(cl.available("resize"), Some(0), "both slots taken");
 
-        // Dropping one guard frees a slot.
+        // A third acquire must park until a slot frees: a tiny timeout around
+        // it must elapse while the pool is full.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), cl.acquire(&["resize"]))
+                .await
+                .is_err(),
+            "a third acquire must block while both slots are held"
+        );
+
+        // Dropping one guard frees a slot, so the next acquire resolves.
         drop(g1);
-        assert!(cl.try_acquire("resize").is_some());
+        let _g3 = cl.acquire(&["resize"]).await;
+        assert_eq!(cl.available("resize"), Some(0));
+        drop(g2);
     }
 
-    #[test]
-    fn concurrency_unregistered_key_is_never_blocked() {
+    #[tokio::test]
+    async fn concurrency_unregistered_key_is_never_limited() {
         let cl = ConcurrencyLimiter::new();
+        // No global cap, no registered key: acquiring takes no permits and
+        // never blocks, no matter how many are outstanding.
+        let mut guards = Vec::new();
         for _ in 0..1000 {
-            assert!(cl.try_acquire("not-registered").is_none(),
-                "unregistered key must always return None (no guard, never limited)");
+            guards.push(cl.acquire(&["not-registered"]).await);
         }
+        assert!(
+            !cl.is_active(),
+            "a limiter with no keys or global cap is inert"
+        );
     }
 
-    #[test]
-    fn concurrency_guard_releases_on_drop() {
+    #[tokio::test]
+    async fn concurrency_guard_releases_on_drop() {
         let cl = ConcurrencyLimiter::new();
         cl.register("task", ConcurrencyPolicy { max_concurrent: 1 });
 
-        assert_eq!(cl.in_flight("task"), 0);
-        let g = cl.try_acquire("task").expect("first acquire");
-        assert_eq!(cl.in_flight("task"), 1);
+        assert_eq!(cl.available("task"), Some(1));
+        let g = cl.acquire(&["task"]).await;
+        assert_eq!(cl.available("task"), Some(0));
         drop(g);
-        assert_eq!(cl.in_flight("task"), 0);
-        // Slot is available again.
-        assert!(cl.try_acquire("task").is_some());
+        assert_eq!(cl.available("task"), Some(1), "slot returns on drop");
+    }
+
+    #[tokio::test]
+    async fn global_cap_bounds_total_in_flight() {
+        // Global cap of 2, no per-key limits. The third dispatch parks.
+        let cl = ConcurrencyLimiter::new().with_global_limit(2);
+        let g1 = cl.acquire(&["a"]).await;
+        let g2 = cl.acquire(&["b"]).await;
+        assert_eq!(cl.global_available(), Some(0));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), cl.acquire(&["c"]))
+                .await
+                .is_err(),
+            "the global cap must block a third dispatch even across different keys"
+        );
+        drop(g1);
+        let _g3 = cl.acquire(&["c"]).await;
+        drop(g2);
+    }
+
+    #[tokio::test]
+    async fn acquire_both_takes_activity_and_shared_key_slots() {
+        // An activity with its own limit AND a shared-key bucket must take a
+        // slot from each (acquire-both, not or-else).
+        let cl = ConcurrencyLimiter::new();
+        cl.register("scrape", ConcurrencyPolicy { max_concurrent: 5 });
+        cl.register("outscraper", ConcurrencyPolicy { max_concurrent: 2 });
+
+        let _g1 = cl.acquire(&["scrape", "outscraper"]).await;
+        let _g2 = cl.acquire(&["scrape", "outscraper"]).await;
+        // The shared bucket is now full though the per-activity limit (5) is not.
+        assert_eq!(cl.available("outscraper"), Some(0));
+        assert_eq!(cl.available("scrape"), Some(3));
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                cl.acquire(&["scrape", "outscraper"])
+            )
+            .await
+            .is_err(),
+            "the shared outscraper bucket (2) must gate even though scrape (5) has room"
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_dedups_repeated_key() {
+        // Passing the same key twice must not consume two slots.
+        let cl = ConcurrencyLimiter::new();
+        cl.register("k", ConcurrencyPolicy { max_concurrent: 1 });
+        let _g = cl.acquire(&["k", "k"]).await;
+        assert_eq!(
+            cl.available("k"),
+            Some(0),
+            "duplicate key takes one slot, not two"
+        );
     }
 }
 

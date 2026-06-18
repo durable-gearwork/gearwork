@@ -71,8 +71,8 @@ pub fn partial_eval(
 
     // Reduce. The reducer suspends at opaque forms (including `pmap`).
     let opaque = opaque_set();
-    let partial = ts_partial_eval(&prepared, ctx, &opaque)
-        .map_err(|e| EngineError::Eval(e.to_string()))?;
+    let partial =
+        ts_partial_eval(&prepared, ctx, &opaque).map_err(|e| EngineError::Eval(e.to_string()))?;
 
     let context = extract_context(ctx);
 
@@ -223,7 +223,11 @@ fn contains_opaque(expr: &Expr) -> bool {
             // For other lists (function calls whose arguments are partially
             // reduced), skip the head symbol — it's a function name, not a
             // variable — and check only the argument positions.
-            let args_start = if matches!(items.first(), Some(Expr::Symbol(_))) { 1 } else { 0 };
+            let args_start = if matches!(items.first(), Some(Expr::Symbol(_))) {
+                1
+            } else {
+                0
+            };
             items[args_start..].iter().any(contains_opaque)
         }
         Expr::Vector(items) => items.iter().any(contains_opaque),
@@ -342,7 +346,10 @@ mod tests {
             "pmap over 2 chunks must produce 2 dispatched tasks"
         );
         let names: Vec<&str> = r2.dispatched.iter().map(|t| t.name.as_str()).collect();
-        assert!(names.iter().all(|n| *n == "work"), "both tasks must be 'work'");
+        assert!(
+            names.iter().all(|n| *n == "work"),
+            "both tasks must be 'work'"
+        );
     }
 
     /// Regression: pmap results (a vector) passed as a value inside :args to a
@@ -368,8 +375,8 @@ mod tests {
         let eid = exec_id();
 
         // Cycle 1: "build" dispatched.
-        let r1 = partial_eval(&e, &mut ctx, eid, &HashMap::new(), &mut seq_minter())
-            .expect("cycle 1");
+        let r1 =
+            partial_eval(&e, &mut ctx, eid, &HashMap::new(), &mut seq_minter()).expect("cycle 1");
         assert!(!r1.completed);
         assert_eq!(r1.dispatched.len(), 1);
         let build_id = r1.dispatched[0].activity_id;
@@ -377,8 +384,8 @@ mod tests {
         // Cycle 2: inject build result — a two-element vector.
         let mut known = HashMap::new();
         known.insert(build_id, serde_json::json!([{"v": 1}, {"v": 2}]));
-        let r2 = partial_eval(&r1.residual, &mut ctx, eid, &known, &mut seq_minter())
-            .expect("cycle 2");
+        let r2 =
+            partial_eval(&r1.residual, &mut ctx, eid, &known, &mut seq_minter()).expect("cycle 2");
         assert!(!r2.completed);
         assert_eq!(r2.dispatched.len(), 2, "pmap expanded to 2 work tasks");
         let work_ids: Vec<_> = r2.dispatched.iter().map(|t| t.activity_id).collect();
@@ -412,14 +419,14 @@ mod tests {
         let mut ctx = ctx();
         let eid = exec_id();
 
-        let r1 = partial_eval(&e, &mut ctx, eid, &HashMap::new(), &mut seq_minter())
-            .expect("cycle 1");
+        let r1 =
+            partial_eval(&e, &mut ctx, eid, &HashMap::new(), &mut seq_minter()).expect("cycle 1");
         let build_id = r1.dispatched[0].activity_id;
 
         let mut known = HashMap::new();
         known.insert(build_id, serde_json::json!([{"v": 10}]));
-        let r2 = partial_eval(&r1.residual, &mut ctx, eid, &known, &mut seq_minter())
-            .expect("cycle 2");
+        let r2 =
+            partial_eval(&r1.residual, &mut ctx, eid, &known, &mut seq_minter()).expect("cycle 2");
         assert_eq!(r2.dispatched.len(), 1);
         let work_id = r2.dispatched[0].activity_id;
 
@@ -429,7 +436,10 @@ mod tests {
             .expect("cycle 3 must not error: nth-of-pmap-result must be serializable as :args");
         assert_eq!(r3.dispatched.len(), 1);
         assert_eq!(r3.dispatched[0].name, "merge");
-        assert_eq!(r3.dispatched[0].args["args"]["schema_ref"], serde_json::json!({"schema": "s1"}));
+        assert_eq!(
+            r3.dispatched[0].args["args"]["schema_ref"],
+            serde_json::json!({"schema": "s1"})
+        );
     }
 
     /// Regression: a let-bound variable passed through run-workflow :args must
@@ -452,7 +462,11 @@ mod tests {
         // run-workflow task.args is always {"args": {...}, "deadline_seconds": ...}
         // so that advance.rs can extract the workflow args with .get("args").
         let wf_args = &task.args["args"];
-        assert_eq!(wf_args["x"], serde_json::json!("hello"), "let-bound value must resolve");
+        assert_eq!(
+            wf_args["x"],
+            serde_json::json!("hello"),
+            "let-bound value must resolve"
+        );
         assert_eq!(wf_args["y"], serde_json::json!("world"));
     }
 

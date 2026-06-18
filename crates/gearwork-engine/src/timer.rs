@@ -383,7 +383,9 @@ mod tests {
             .insert(entry(e0 + chrono::Duration::milliseconds(50)))
             .expect("insert");
         // Before 50 ms: nothing.
-        assert!(wheel.tick(e0 + chrono::Duration::milliseconds(40)).is_empty());
+        assert!(wheel
+            .tick(e0 + chrono::Duration::milliseconds(40))
+            .is_empty());
         // At/after 50 ms: fires once.
         let fired = wheel.tick(e0 + chrono::Duration::milliseconds(60));
         assert_eq!(fired.len(), 1);

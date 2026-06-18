@@ -141,7 +141,10 @@ impl MemoStore {
     /// Builds a store directly from a [`CacheConfig`].
     pub fn from_config(config: &CacheConfig) -> Result<Self, EngineError> {
         let op = build_operator(config)?;
-        Ok(Self::new(op, Duration::from_secs(config.default_ttl_seconds)))
+        Ok(Self::new(
+            op,
+            Duration::from_secs(config.default_ttl_seconds),
+        ))
     }
 
     /// Maps a cache key to a backend path. Keys may contain characters awkward

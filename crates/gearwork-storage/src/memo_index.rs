@@ -35,10 +35,7 @@ impl Store {
     }
 
     /// Reads the index entry for a cache key, if present.
-    pub fn get_memo_index(
-        &self,
-        cache_key: &str,
-    ) -> Result<Option<MemoIndexEntry>, StorageError> {
+    pub fn get_memo_index(&self, cache_key: &str) -> Result<Option<MemoIndexEntry>, StorageError> {
         match self.memoization().get(cache_key.as_bytes())? {
             None => Ok(None),
             Some(bytes) => {

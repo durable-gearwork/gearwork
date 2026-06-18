@@ -324,6 +324,7 @@ mod tests {
         let aid = Uuid::new_v4();
         let task = crate::activity::ActivityTask {
             activity_id: aid,
+            parent_id: None,
             execution_id: exec,
             kind: crate::activity::ActivityKind::Activity,
             name: "remote".into(),

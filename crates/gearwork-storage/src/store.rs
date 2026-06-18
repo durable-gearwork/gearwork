@@ -40,6 +40,9 @@ pub struct Store {
     results: PartitionHandle,
     cron_schedules: PartitionHandle,
     activity_index: PartitionHandle,
+    audit: PartitionHandle,
+    /// Monotonic tie-breaker for audit keys written in the same millisecond.
+    audit_seq: Arc<AtomicU64>,
     /// Best-effort cache of the next sequence number per recently-touched
     /// execution, so the common append path skips a range scan. Correctness
     /// never depends on it — a miss falls back to reading the log tail.
@@ -102,7 +105,8 @@ impl Store {
         let workflows = keyspace.open_partition("workflows", opts.clone())?;
         let results = keyspace.open_partition("results", opts.clone())?;
         let cron_schedules = keyspace.open_partition("cron_schedules", opts.clone())?;
-        let activity_index = keyspace.open_partition("activity_index", opts)?;
+        let activity_index = keyspace.open_partition("activity_index", opts.clone())?;
+        let audit = keyspace.open_partition("audit", opts)?;
 
         Ok(Self {
             keyspace,
@@ -114,6 +118,8 @@ impl Store {
             results,
             cron_schedules,
             activity_index,
+            audit,
+            audit_seq: Arc::new(AtomicU64::new(0)),
             seq_hint: Arc::new(dashmap_shim::Map::new()),
         })
     }
@@ -179,7 +185,10 @@ impl Store {
 
     /// Reads a cron schedule definition by name, or `None` if unregistered.
     pub fn get_cron(&self, name: &str) -> Result<Option<Vec<u8>>, StorageError> {
-        Ok(self.cron_schedules.get(name.as_bytes())?.map(|v| v.to_vec()))
+        Ok(self
+            .cron_schedules
+            .get(name.as_bytes())?
+            .map(|v| v.to_vec()))
     }
 
     /// Lists all `(name, bytes)` cron schedule definitions.
@@ -196,6 +205,71 @@ impl Store {
     pub fn delete_cron(&self, name: &str) -> Result<(), StorageError> {
         self.cron_schedules.remove(name.as_bytes())?;
         Ok(())
+    }
+
+    // --- Control-plane audit log --------------------------------------------
+
+    /// Builds the 16-byte audit key: `millis_be (8) || counter_be (8)`. The
+    /// timestamp orders entries chronologically; the counter breaks ties between
+    /// entries written in the same millisecond so none overwrite each other.
+    fn audit_key(&self, entry: &crate::audit::AuditEntry) -> [u8; 16] {
+        let millis = entry.timestamp.timestamp_millis() as u64;
+        let counter = self.audit_seq.fetch_add(1, Ordering::Relaxed);
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&millis.to_be_bytes());
+        key[8..].copy_from_slice(&counter.to_be_bytes());
+        key
+    }
+
+    /// Appends an audit entry. Best-effort by convention at the call sites: an
+    /// audit-write failure should never block the operation being audited.
+    pub fn append_audit(&self, entry: &crate::audit::AuditEntry) -> Result<(), StorageError> {
+        let key = self.audit_key(entry);
+        let bytes = serde_json::to_vec(entry).map_err(StorageError::Serialize)?;
+        self.audit.insert(key, bytes)?;
+        Ok(())
+    }
+
+    /// Lists one page of audit entries, newest first.
+    ///
+    /// `cursor` is the opaque hex key returned as `next_cursor` by the previous
+    /// page; pass `None` for the first page. Iteration is a bounded reverse range
+    /// scan, so a page costs one scan regardless of log size.
+    pub fn list_audit_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<AuditPage, StorageError> {
+        use std::ops::Bound;
+
+        // Newest-first means we scan the key space in reverse. The cursor is the
+        // last key we returned; continue strictly before it (smaller keys).
+        let upper: Bound<Vec<u8>> = match cursor {
+            Some(hex) => {
+                let key = decode_hex16(hex)
+                    .ok_or_else(|| StorageError::InvalidCursor(hex.to_string()))?;
+                Bound::Excluded(key.to_vec())
+            }
+            None => Bound::Unbounded,
+        };
+
+        let mut entries = Vec::new();
+        let mut next_cursor = None;
+        for item in self.audit.range((Bound::<Vec<u8>>::Unbounded, upper)).rev() {
+            let (key, value) = item?;
+            let entry: crate::audit::AuditEntry =
+                serde_json::from_slice(&value).map_err(StorageError::Deserialize)?;
+            let key_hex = encode_hex(&key);
+            entries.push(entry);
+            if entries.len() >= limit {
+                next_cursor = Some(key_hex);
+                break;
+            }
+        }
+        Ok(AuditPage {
+            entries,
+            next_cursor,
+        })
     }
 
     // --- Named results (save-result opaque form) ----------------------------
@@ -215,7 +289,8 @@ impl Store {
         key: &str,
         value: &[u8],
     ) -> Result<(), StorageError> {
-        self.results.insert(Self::result_key(execution_id, key), value)?;
+        self.results
+            .insert(Self::result_key(execution_id, key), value)?;
         Ok(())
     }
 
@@ -225,7 +300,10 @@ impl Store {
         execution_id: &ExecutionId,
         key: &str,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        Ok(self.results.get(Self::result_key(execution_id, key))?.map(|v| v.to_vec()))
+        Ok(self
+            .results
+            .get(Self::result_key(execution_id, key))?
+            .map(|v| v.to_vec()))
     }
 
     /// Lists all `(key, bytes)` saved for an execution, in key order.
@@ -303,11 +381,7 @@ impl Store {
         let mut start = [0u8; 16];
         start.copy_from_slice(id);
         let prefix = start;
-        let last = self
-            .history
-            .prefix(prefix)
-            .next_back()
-            .transpose()?;
+        let last = self.history.prefix(prefix).next_back().transpose()?;
         match last {
             None => Ok(0),
             Some((key, _)) => {
@@ -418,7 +492,8 @@ impl Store {
         let mut state = state.clone();
         state.updated_at = Utc::now();
         let value = serde_json::to_vec(&state).map_err(StorageError::Serialize)?;
-        self.executions.insert(state.execution_id.as_bytes(), value)?;
+        self.executions
+            .insert(state.execution_id.as_bytes(), value)?;
         Ok(())
     }
 
@@ -430,8 +505,7 @@ impl Store {
         match self.executions.get(execution_id.as_bytes())? {
             None => Ok(None),
             Some(bytes) => {
-                let state =
-                    serde_json::from_slice(&bytes).map_err(StorageError::Deserialize)?;
+                let state = serde_json::from_slice(&bytes).map_err(StorageError::Deserialize)?;
                 Ok(Some(state))
             }
         }
@@ -525,6 +599,40 @@ pub struct ExecutionPage {
     /// scan exhausted the partition (the *filtered* result may still be empty
     /// while more pages existed — only `None` ends the iteration).
     pub next_cursor: Option<ExecutionId>,
+}
+
+/// One page of audit entries (newest first) plus the cursor for the next page.
+pub struct AuditPage {
+    /// The entries, newest first.
+    pub entries: Vec<crate::audit::AuditEntry>,
+    /// Opaque hex cursor; pass to the next call to continue. `None` at the end.
+    pub next_cursor: Option<String>,
+}
+
+/// Lowercase-hex encoding of a byte slice (audit cursor serialization).
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(char::from_digit((b >> 4) as u32, 16).unwrap_or('0'));
+        s.push(char::from_digit((b & 0x0f) as u32, 16).unwrap_or('0'));
+    }
+    s
+}
+
+/// Decodes exactly 32 hex chars into a 16-byte audit key. Returns `None` on any
+/// malformed input (wrong length or non-hex char).
+fn decode_hex16(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let bytes = s.as_bytes();
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
 }
 
 // Copyright (c) 2026 Durable Programming, LLC. All rights reserved.

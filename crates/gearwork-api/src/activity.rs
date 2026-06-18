@@ -20,6 +20,8 @@ use crate::state::AppState;
 #[derive(Debug, Serialize)]
 pub struct ActivityView {
     pub activity_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
     pub execution_id: String,
     pub name: String,
     pub args: serde_json::Value,
@@ -28,6 +30,22 @@ pub struct ActivityView {
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_id: Option<String>,
+}
+
+impl From<gearwork_storage::ActivityRecord> for ActivityView {
+    fn from(r: gearwork_storage::ActivityRecord) -> Self {
+        ActivityView {
+            activity_id: r.activity_id.to_string(),
+            parent_id: r.parent_id.map(|id| id.to_string()),
+            execution_id: r.execution_id.to_string(),
+            name: r.name,
+            args: r.args,
+            status: status_str(r.status).to_string(),
+            scheduled_at: r.scheduled_at.to_rfc3339(),
+            updated_at: r.updated_at.to_rfc3339(),
+            log_id: r.log_id.map(|id| id.to_string()),
+        }
+    }
 }
 
 fn status_str(s: ActivityStatus) -> &'static str {
@@ -110,8 +128,7 @@ pub async fn list_activities(
     let cursor = match &query.cursor {
         None => None,
         Some(s) => Some(
-            Uuid::parse_str(s)
-                .map_err(|e| ApiError::BadRequest(format!("invalid cursor: {e}")))?,
+            Uuid::parse_str(s).map_err(|e| ApiError::BadRequest(format!("invalid cursor: {e}")))?,
         ),
     };
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
@@ -124,20 +141,7 @@ pub async fn list_activities(
         status,
     )?;
 
-    let activities = page
-        .records
-        .into_iter()
-        .map(|r| ActivityView {
-            activity_id: r.activity_id.to_string(),
-            execution_id: r.execution_id.to_string(),
-            name: r.name,
-            args: r.args,
-            status: status_str(r.status).to_string(),
-            scheduled_at: r.scheduled_at.to_rfc3339(),
-            updated_at: r.updated_at.to_rfc3339(),
-            log_id: r.log_id.map(|id| id.to_string()),
-        })
-        .collect();
+    let activities = page.records.into_iter().map(ActivityView::from).collect();
 
     Ok(Json(ListActivitiesResponse {
         activities,
@@ -189,22 +193,97 @@ pub async fn list_execution_activities(
     let mut activities = Vec::with_capacity(activity_ids.len());
     for activity_id in activity_ids {
         if let Some(record) = state.store.get_activity_record(activity_id)? {
-            activities.push(ActivityView {
-                activity_id: record.activity_id.to_string(),
-                execution_id: id.clone(),
-                name: record.name,
-                args: record.args,
-                status: status_str(record.status).to_string(),
-                scheduled_at: record.scheduled_at.to_rfc3339(),
-                updated_at: record.updated_at.to_rfc3339(),
-                log_id: record.log_id.map(|id| id.to_string()),
-            });
+            activities.push(ActivityView::from(record));
         }
     }
 
     Ok(Json(ExecutionActivitiesResponse {
         execution_id: id,
         activities,
+    })
+    .into_response())
+}
+
+// --- Pmap / parent progress --------------------------------------------------
+
+/// Response body for `GET /activities/:parent_id/progress`.
+///
+/// Aggregate status of every activity spawned by one parent form (typically a
+/// `pmap`). `total` is the number of child activities indexed so far; the four
+/// status counts sum to `total`.
+#[derive(Debug, Serialize)]
+pub struct PmapProgressResponse {
+    pub parent_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub total: u64,
+    pub scheduled: u64,
+    pub running: u64,
+    pub completed: u64,
+    pub failed: u64,
+    /// Convenience: `completed + failed` over `total`, the fraction of children
+    /// that have reached a terminal state. `0.0` when nothing is indexed yet.
+    pub fraction_done: f64,
+}
+
+/// `GET /activities/:parent_id/progress`
+///
+/// Returns the in-progress status of the activities a parent form spawned —
+/// the per-pmap view. Folds the child records into status counts in one scan.
+/// A parent with no children indexed yet returns zeroed counts (not a 404):
+/// the pmap may simply not have expanded its tasks yet.
+pub async fn pmap_progress(
+    State(state): State<AppState>,
+    AxumPath(parent_id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let parent_id = Uuid::parse_str(&parent_id)
+        .map_err(|e| ApiError::BadRequest(format!("invalid parent id: {e}")))?;
+
+    let progress = state.store.pmap_progress(parent_id)?;
+    let terminal = progress.completed + progress.failed;
+    let fraction_done = if progress.total == 0 {
+        0.0
+    } else {
+        terminal as f64 / progress.total as f64
+    };
+
+    Ok(Json(PmapProgressResponse {
+        parent_id: parent_id.to_string(),
+        execution_id: progress.execution_id.map(|id| id.to_string()),
+        name: progress.name,
+        total: progress.total,
+        scheduled: progress.scheduled,
+        running: progress.running,
+        completed: progress.completed,
+        failed: progress.failed,
+        fraction_done,
+    })
+    .into_response())
+}
+
+/// `GET /activities/:parent_id/children`
+///
+/// Lists every activity spawned by one parent form, in activity-id order. The
+/// full per-child detail behind the aggregate `pmap_progress` returns.
+pub async fn list_activity_children(
+    State(state): State<AppState>,
+    AxumPath(parent_id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let parent_id = Uuid::parse_str(&parent_id)
+        .map_err(|e| ApiError::BadRequest(format!("invalid parent id: {e}")))?;
+
+    let activities: Vec<ActivityView> = state
+        .store
+        .list_activity_children(parent_id)?
+        .into_iter()
+        .map(ActivityView::from)
+        .collect();
+
+    Ok(Json(ListActivitiesResponse {
+        activities,
+        next_cursor: None,
     })
     .into_response())
 }
@@ -225,8 +304,8 @@ pub async fn append_log(
     AxumPath(activity_id): AxumPath<String>,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
-    let activity_id =
-        Uuid::parse_str(&activity_id).map_err(|e| ApiError::BadRequest(format!("invalid activity id: {e}")))?;
+    let activity_id = Uuid::parse_str(&activity_id)
+        .map_err(|e| ApiError::BadRequest(format!("invalid activity id: {e}")))?;
 
     let mut record = state
         .store
@@ -240,9 +319,9 @@ pub async fn append_log(
             let id = Uuid::new_v4();
             let path = log_path(&state.log_dir, id);
             let parent = path.parent().expect("log path has parent");
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                ApiError::Internal(format!("create log dir: {e}"))
-            })?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| ApiError::Internal(format!("create log dir: {e}")))?;
             record.log_id = Some(id);
             record.updated_at = chrono::Utc::now();
             state.store.put_activity_record(&record)?;
@@ -261,7 +340,11 @@ pub async fn append_log(
         .await
         .map_err(|e| ApiError::Internal(format!("write log chunk: {e}")))?;
 
-    Ok((StatusCode::OK, Json(serde_json::json!({"log_id": log_id.to_string()}))).into_response())
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({"log_id": log_id.to_string()})),
+    )
+        .into_response())
 }
 
 /// `GET /activities/:activity_id/log`
@@ -272,8 +355,8 @@ pub async fn get_log(
     State(state): State<AppState>,
     AxumPath(activity_id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    let activity_id =
-        Uuid::parse_str(&activity_id).map_err(|e| ApiError::BadRequest(format!("invalid activity id: {e}")))?;
+    let activity_id = Uuid::parse_str(&activity_id)
+        .map_err(|e| ApiError::BadRequest(format!("invalid activity id: {e}")))?;
 
     let record = state
         .store

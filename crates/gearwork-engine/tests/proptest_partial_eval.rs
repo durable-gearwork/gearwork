@@ -37,9 +37,7 @@ fn arb_pure_expr(depth: u32) -> BoxedStrategy<Expr> {
     prop_oneof![
         leaf.clone(),
         // (+ a b) over numbers
-        (
-            prop::collection::vec((-100i64..100).prop_map(|n| Expr::Number(n as f64)), 0..4)
-        )
+        (prop::collection::vec((-100i64..100).prop_map(|n| Expr::Number(n as f64)), 0..4))
             .prop_map(|mut args| {
                 let mut items = vec![Expr::Symbol("+".into())];
                 items.append(&mut args);

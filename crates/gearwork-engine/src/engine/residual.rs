@@ -6,8 +6,8 @@ use gearwork_storage::{ExecutionId, Store};
 use crate::activity::{parse_activity_form, ActivityTask};
 use crate::error::EngineError;
 
-use super::types::ResidualSnapshot;
 use super::history::source_from_history;
+use super::types::ResidualSnapshot;
 
 /// Parses a workflow's source into a single `Expr`.
 ///
@@ -15,8 +15,8 @@ use super::history::source_from_history;
 /// We wrap multiple top-level forms in a `(do ...)` so the whole module reduces
 /// as one expression.
 pub(super) fn parse_workflow(source: &str) -> Result<Expr, EngineError> {
-    let module = trongoscript_parser::parse_module(source)
-        .map_err(|e| EngineError::Parse(e.to_string()))?;
+    let module =
+        trongoscript_parser::parse_module(source).map_err(|e| EngineError::Parse(e.to_string()))?;
     Ok(match module.forms.len() {
         1 => module.forms.into_iter().next().expect("checked len == 1"),
         _ => {

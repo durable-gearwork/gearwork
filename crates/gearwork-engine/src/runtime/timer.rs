@@ -301,8 +301,7 @@ impl WorkflowRuntime {
         delay: std::time::Duration,
     ) -> Result<(), EngineError> {
         let fire_at = Utc::now()
-            + chrono::Duration::from_std(delay)
-                .unwrap_or_else(|_| chrono::Duration::seconds(1));
+            + chrono::Duration::from_std(delay).unwrap_or_else(|_| chrono::Duration::seconds(1));
         let timer_id = Uuid::new_v4();
         tracing::info!(%execution_id, %activity_id, attempt, ?delay, "scheduling activity retry");
         record_timer_started(&self.store, &execution_id, timer_id, fire_at)?;
@@ -310,7 +309,10 @@ impl WorkflowRuntime {
             timer_id,
             execution_id,
             fire_at,
-            callback: TimerCallback::RetryActivity { activity_id, attempt },
+            callback: TimerCallback::RetryActivity {
+                activity_id,
+                attempt,
+            },
         };
         let mut wheel = self.timer_wheel.lock().await;
         // A retry whose deadline already passed fires on the next tick anyway;

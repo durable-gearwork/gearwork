@@ -125,8 +125,12 @@ mod tests {
         let (_dir, store) = temp_store();
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        store.put_lease(a, &lease(ExecutionId::new())).expect("put a");
-        store.put_lease(b, &lease(ExecutionId::new())).expect("put b");
+        store
+            .put_lease(a, &lease(ExecutionId::new()))
+            .expect("put a");
+        store
+            .put_lease(b, &lease(ExecutionId::new()))
+            .expect("put b");
         let listed = store.list_leases().expect("list");
         assert_eq!(listed.len(), 2);
         let ids: Vec<Uuid> = listed.iter().map(|(id, _)| *id).collect();

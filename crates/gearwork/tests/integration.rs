@@ -62,17 +62,20 @@ async fn submit(client: &reqwest::Client, base: &str, source: &str) -> String {
         .send()
         .await
         .expect("submit");
-    assert!(resp.status().is_success(), "submit failed: {}", resp.status());
+    assert!(
+        resp.status().is_success(),
+        "submit failed: {}",
+        resp.status()
+    );
     let body: serde_json::Value = resp.json().await.expect("json");
-    body["execution_id"].as_str().expect("execution_id").to_string()
+    body["execution_id"]
+        .as_str()
+        .expect("execution_id")
+        .to_string()
 }
 
 /// Polls the execution until it reaches a terminal status, returning the view.
-async fn await_completion(
-    client: &reqwest::Client,
-    base: &str,
-    id: &str,
-) -> serde_json::Value {
+async fn await_completion(client: &reqwest::Client, base: &str, id: &str) -> serde_json::Value {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let resp = client
@@ -200,7 +203,12 @@ async fn two_workflows_complete_concurrently() {
     wait_until_up(&client, &base).await;
 
     let a = submit(&client, &base, "(+ 1 2 3)").await;
-    let b = submit(&client, &base, r#"(run-activity :name "gw/echo" :args {:ok true})"#).await;
+    let b = submit(
+        &client,
+        &base,
+        r#"(run-activity :name "gw/echo" :args {:ok true})"#,
+    )
+    .await;
 
     let va = await_completion(&client, &base, &a).await;
     let vb = await_completion(&client, &base, &b).await;

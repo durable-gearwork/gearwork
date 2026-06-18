@@ -211,8 +211,23 @@ Calling an activity with no definition (and no registered builtin) is an error, 
 | `POST /activities/:id/heartbeat` | Worker extends its lease; `{"cancelled": true}` tells it to halt. |
 | `POST /activities/:id/complete` | Worker reports a result: `{"result": ...}`. `409` if the lease lapsed. |
 | `POST /activities/:id/fail` | Worker reports a failure: `{"error": {"type": "...", "message": "..."}}`. `409` if the lease lapsed. |
+| `POST /crons` | Register a cron schedule (`name`, `workflow_name`, `schedule`, optional `args`, `enabled`, `deadline_seconds`, `timezone`). |
+| `GET /crons`, `GET /crons/:name`, `DELETE /crons/:name` | List, read, and remove schedules. |
+| `POST /crons/:name/trigger` | Fire a schedule immediately, starting one execution. |
 | `GET /healthz` | Liveness: `200` when the process is up. |
 | `GET /metrics` | Prometheus text format: executions by status, dispatch/completion/failure counters, activity latency, queue depth, outstanding leases, timer wheel size, engine channel depth. |
+| `GET /stats` | Time-bucketed execution counts over a trailing window: `?window=24h&bucket=1h`. Each bucket reports `started`, `completed`, `failed`, `cancelled`. |
+| `GET /audit` | Control-plane audit log, newest first, cursor-paginated: `?limit=50&cursor=...`. |
+
+### Schedules and timezones
+
+A cron schedule is a standard 5-field expression evaluated in UTC by default. Set `timezone` to an IANA name (e.g. `"America/New_York"`) to pin the expression to local wall-clock time — a `"0 9 * * *"` schedule then fires at 9am local across daylight-saving transitions. The timer wheel still stores the resulting instant in UTC; only the interpretation of the expression changes. An unknown timezone is rejected at registration rather than silently never firing.
+
+### Statistics and audit
+
+`GET /stats` answers "how did things go over the last day?" without an external time-series database: it scans the executions partition and buckets by time — `started` counts by creation time, the terminal counts by when the status was set. Buckets are aligned to the bucket width so the same instant always lands in the same bucket.
+
+`GET /audit` records control-plane mutations that leave no trace in workflow history: cron create/delete/trigger, workflow registration, execution cancellation, and dead-letter requeue. Each entry carries a timestamp, an action verb, the target, the request's source address (when known), and an optional detail. Identity is only as strong as the transport — a single shared bearer token carries no user — so the source address is the best available actor today.
 
 ### Cancellation and deadlines
 

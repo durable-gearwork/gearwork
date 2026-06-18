@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use gearwork_engine::{ActivityDefinition, CacheConfig, RateLimitPolicy};
+use gearwork_engine::{ActivityDefinition, CacheConfig, ConcurrencyPolicy, RateLimitPolicy};
 
 /// The top-level server configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -54,10 +54,34 @@ pub struct Config {
     /// ```
     #[serde(default)]
     pub rate_limits: HashMap<String, RateLimitPolicy>,
+    /// Named concurrency buckets for sharing an in-flight cap across several
+    /// activities. An activity references a bucket by setting `:concurrency-key`
+    /// at the call site; a per-activity cap is set on the definition's
+    /// `concurrency_limit` instead. When an activity has both, it holds a slot
+    /// in each (acquire-both).
+    ///
+    /// ```toml
+    /// [concurrency.outscraper]
+    /// max_concurrent = 4
+    /// ```
+    #[serde(default)]
+    pub concurrency: HashMap<String, ConcurrencyPolicy>,
+    /// Server-wide ceiling on how many activity dispatches may run at once,
+    /// across every execution and every bucket. This is the backstop that keeps
+    /// a large `pmap` fan-out from spawning unbounded subprocesses. Set to 0 to
+    /// disable the global cap (per-bucket limits still apply).
+    #[serde(default = "default_max_concurrent_dispatches")]
+    pub max_concurrent_dispatches: usize,
 }
 
 fn default_bind() -> SocketAddr {
     "127.0.0.1:8080".parse().expect("valid default bind addr")
+}
+
+/// The default server-wide in-flight dispatch cap. Chosen to keep a big fan-out
+/// busy on a multi-core box without forking hundreds of subprocesses at once.
+fn default_max_concurrent_dispatches() -> usize {
+    64
 }
 
 impl Config {
@@ -134,6 +158,8 @@ mod tests {
             cache: gearwork_engine::CacheConfig::default(),
             activities: HashMap::new(),
             rate_limits: HashMap::new(),
+            concurrency: HashMap::new(),
+            max_concurrent_dispatches: default_max_concurrent_dispatches(),
         };
         assert!(cfg.validate().is_ok());
     }
@@ -147,6 +173,8 @@ mod tests {
             cache: gearwork_engine::CacheConfig::default(),
             activities: HashMap::new(),
             rate_limits: HashMap::new(),
+            concurrency: HashMap::new(),
+            max_concurrent_dispatches: default_max_concurrent_dispatches(),
         };
         assert!(cfg.validate().is_err());
     }
@@ -229,6 +257,46 @@ mod tests {
             toml::from_str::<Config>(text).is_err(),
             "an unknown retry-policy key must be rejected"
         );
+    }
+
+    #[test]
+    fn parses_concurrency_buckets_and_global_cap() {
+        let text = r#"
+            data_dir = "/var/lib/gearwork"
+            max_concurrent_dispatches = 32
+
+            [concurrency.outscraper]
+            max_concurrent = 4
+
+            [activities.scrape]
+            type = "subprocess"
+            cmd = "scrape.sh"
+
+            [activities.scrape.concurrency_limit]
+            max_concurrent = 10
+        "#;
+        let cfg: Config = toml::from_str(text).expect("parse");
+        assert_eq!(cfg.max_concurrent_dispatches, 32);
+        assert_eq!(cfg.concurrency["outscraper"].max_concurrent, 4);
+        assert_eq!(
+            cfg.activities["scrape"]
+                .concurrency_limit
+                .as_ref()
+                .expect("per-activity limit")
+                .max_concurrent,
+            10
+        );
+    }
+
+    #[test]
+    fn global_dispatch_cap_defaults_when_omitted() {
+        let text = r#"data_dir = "/var/lib/gearwork""#;
+        let cfg: Config = toml::from_str(text).expect("parse");
+        assert_eq!(
+            cfg.max_concurrent_dispatches, 64,
+            "an omitted global cap must fall back to the default, not zero (unbounded)"
+        );
+        assert!(cfg.concurrency.is_empty());
     }
 
     #[test]

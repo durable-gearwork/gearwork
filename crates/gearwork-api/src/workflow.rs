@@ -1,6 +1,8 @@
 //! Client-facing handlers: submit a workflow, query an execution.
 
-use axum::extract::{Path, State};
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -9,6 +11,7 @@ use tokio::time::{timeout, Duration};
 
 use gearwork_storage::{ExecutionId, ExecutionStatus};
 
+use crate::audit;
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -51,6 +54,7 @@ pub struct SubmitResponse {
 /// the execution id. Requires a runtime; without one, returns 503.
 pub async fn submit(
     State(state): State<AppState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     Json(body): Json<SubmitBody>,
 ) -> Result<Response, ApiError> {
     let runtime = state.runtime.as_ref().ok_or(ApiError::EngineUnavailable)?;
@@ -60,6 +64,13 @@ pub async fn submit(
         .register_workflows(&body.source)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     if !registered.is_empty() {
+        audit::record(
+            &state,
+            audit::source_of(&connect_info),
+            "workflow.register",
+            registered.join(","),
+            None,
+        );
         return Ok((StatusCode::CREATED, Json(RegisterResponse { registered })).into_response());
     }
 
@@ -310,6 +321,7 @@ pub struct CancelBody {
 /// that already finished returns `409 Conflict`.
 pub async fn cancel_execution(
     State(state): State<AppState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     Path(id): Path<String>,
     body: Option<Json<CancelBody>>,
 ) -> Result<Response, ApiError> {
@@ -343,10 +355,18 @@ pub async fn cancel_execution(
         .engine_tx
         .send(gearwork_engine::EngineEvent::CancelWorkflow {
             execution_id,
-            reason,
+            reason: reason.clone(),
         })
         .await
         .map_err(|_| ApiError::EngineUnavailable)?;
+
+    audit::record(
+        &state,
+        audit::source_of(&connect_info),
+        "execution.cancel",
+        execution_id.to_string(),
+        reason,
+    );
 
     Ok((
         StatusCode::ACCEPTED,
@@ -531,8 +551,8 @@ pub async fn get_result(
 
     // The stored bytes are already serialized JSON, so return them directly
     // rather than double-encoding.
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|e| ApiError::BadRequest(format!("stored result is not valid JSON: {e}")))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::BadRequest(format!("stored result is not valid JSON: {e}")))?;
     Ok(Json(value).into_response())
 }
 
